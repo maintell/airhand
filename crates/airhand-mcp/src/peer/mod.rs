@@ -16,6 +16,7 @@ use crate::peer::terminal::TerminalSession;
 pub mod decode;
 pub mod desktop;
 pub mod exec;
+pub mod files;
 pub mod keys;
 pub mod terminal;
 
