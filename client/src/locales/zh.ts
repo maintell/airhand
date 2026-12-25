@@ -92,8 +92,6 @@ export default {
   "host.pairing": "配对码",
   "host.pairingHint": "首次连接时需要",
   "host.copyPairing": "复制配对码",
-  "host.showPairing": "显示配对码",
-  "host.hidePairing": "隐藏配对码",
   "host.newPairing": "更换配对码",
   "host.pairingLocked": "有人多次输错配对码，配对已暂停。换一个配对码后恢复",
   "host.pairingLockedAction": "换一个配对码",

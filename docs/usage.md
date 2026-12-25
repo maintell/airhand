@@ -12,7 +12,7 @@ On the desktop **Home** page, **This device** shows the details needed to connec
 
 On desktop and in the web console, **Settings → General → Home wallpaper** lets you pick a preset or a local image (PNG, JPEG or WebP, up to 32 MB). The desktop app saves the wallpaper for the signed-in user and restores it when you reopen the window from the tray or restart the app. The web console stores it in the current browser. Switching back to a preset removes the saved copy, not the original image. This does not change the remote desktop or the host's privacy screen.
 
-The pairing code is hidden by default. Click the eye to reveal it for 30 seconds or until the window loses focus. You can also copy it without revealing it. Only share these codes with someone you trust.
+The pairing code is shown under the control code, and the button next to it copies it. Only share these codes with someone you trust.
 
 - Whether this computer can be controlled right now (Ready / Connecting to the server / Not connected…), and anything that needs fixing (missing macOS permissions, the host service not running and so on), with a button to fix it
 - The **control code** (in large digits, click to copy) and the **pairing code**: a controller that hasn't paired with this computer needs it, besides the control code, the first time it connects (see "Pairing" below). The buttons next to them **change the control code** (after confirming: the old code stops working immediately and connected controllers are disconnected; the pairing code changes too and all paired controllers are forgotten) and **change the pairing code**

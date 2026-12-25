@@ -87,8 +87,6 @@ const en: Record<MsgKey, Msg> = {
   "host.pairing": "Pairing code",
   "host.pairingHint": "For first-time connections",
   "host.copyPairing": "Copy pairing code",
-  "host.showPairing": "Show pairing code",
-  "host.hidePairing": "Hide pairing code",
   "host.newPairing": "Change the pairing code",
   "host.pairingLocked": "Pairing is paused after too many wrong pairing codes. A new pairing code resumes it",
   "host.pairingLockedAction": "New pairing code",

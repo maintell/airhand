@@ -39,7 +39,6 @@ import {
   IconWarn,
 } from "./Icons";
 import { Logo } from "./Logo";
-import { PairingCode } from "./PairingCode";
 import { ToolbarPositionPicker } from "./SessionToolbar";
 import { RoutePreference } from "./Route";
 import { WallpaperPicker } from "./Wallpaper";
@@ -502,7 +501,9 @@ function HostPage({ host }: { host: HostState }) {
             </button>
           </Row>
           <Row title={t("host.pairing")} desc={t("security.pairingHint")}>
-            {host.pairing && !host.pairingLocked && <PairingCode value={host.pairing} />}
+            {host.pairing && !host.pairingLocked && (
+              <span className="row-value mono">{`${host.pairing.slice(0, 3)} ${host.pairing.slice(3)}`}</span>
+            )}
             <button className="ghost-btn small" onClick={() => hostAction({ cmd: "newPairing" })}>
               <IconRefresh size={14} />
               {t("common.change")}

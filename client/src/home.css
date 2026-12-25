@@ -288,7 +288,7 @@
   font-weight: 500;
 }
 .paste-btn svg { width: 1.2em; height: auto; }
-.paste-btn:hover, .big-code:hover:enabled .copy-action, .pairing-code:hover { background-color: var(--press); }
+.paste-btn:hover, .big-code:hover:enabled .copy-action { background-color: var(--press); }
 .resolution-size input, .connect-form .pairing-input {
   min-width: 0;
   width: 100%;

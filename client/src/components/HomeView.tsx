@@ -8,7 +8,6 @@ import { store, useStore } from "../lib/store";
 import { ConnectCard } from "./ConnectCard";
 import { DeviceList } from "./DeviceList";
 import { IconCheck, IconChevron, IconCopy, IconInfo, IconLock, IconMonitor, IconRefresh, IconShieldCheck, IconTerminal, IconWarn } from "./Icons";
-import { PairingCode } from "./PairingCode";
 import { AccessToggle } from "./SettingsView";
 
 const LocalTerminals = lazy(() => import("./LocalTerminals"));
@@ -244,7 +243,7 @@ function Codes({ host }: { host: HostState }) {
             <span>{t("host.pairing")}</span><span className="field-hint">{t("host.pairingHint")}</span>
           </div>
           <div className="pairing-actions">
-            <PairingCode value={pairing} />
+            <span className="pairing-code">{fmtCode(pairing)}</span>
             <button className="icon-btn" title={t("host.copyPairing")} aria-label={t("host.copyPairing")} onClick={() => copy("pairing")}>
               {copied === "pairing" ? <IconCheck size={20} /> : <IconCopy size={20} />}
             </button>
