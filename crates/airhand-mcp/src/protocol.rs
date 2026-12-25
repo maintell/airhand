@@ -212,7 +212,6 @@ pub fn add_complete_if_modern(result: &mut Value, era: Era, version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use serde_json::json;
 
     #[test]

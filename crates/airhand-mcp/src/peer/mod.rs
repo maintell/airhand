@@ -152,10 +152,16 @@ impl PeerManager {
             pairing,
             ..ConnectOptions::default()
         };
-        let info = svc
-            .connect(&resolved.code, opts, terminal.clone(), Frontend::Browser)
-            .await
-            .map_err(map_problem)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let info = loop {
+            match svc.connect(&resolved.code, opts.clone(), terminal.clone(), Frontend::Browser).await {
+                Ok(i) => break i,
+                Err(airhand_link::Problem::NotConnected) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(map_problem(e)),
+            }
+        };
         terminal.bind(info.sid);
         let handle = new_handle();
         let peer = Arc::new(Peer {

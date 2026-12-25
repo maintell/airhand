@@ -7,6 +7,7 @@ use crate::peer::exec::{Shell, split_marker, strip_ansi};
 
 pub const BEGIN: &str = "__AIRHAND_FILE_BEGIN__";
 pub const END: &str = "__AIRHAND_FILE_END__";
+pub const DATA: &str = "__AIRHAND_FILE_DATA__";
 pub const HEREDOC: &str = "__AIRHAND_EOF__";
 
 pub fn sh_quote(s: &str) -> String {
@@ -26,14 +27,14 @@ pub fn wrap76(s: &str) -> String {
 pub fn read_script(shell: Shell, _platform: Platform, path: &str, offset: u64, max_bytes: u32) -> String {
     match shell {
         Shell::PowerShell => format!(
-            "Write-Output \"{BEGIN}\"\n$__ah_fs = [System.IO.File]::OpenRead({p})\ntry {{ $__ah_fs.Seek({offset}, [System.IO.SeekOrigin]::Begin) | Out-Null; $__ah_buf = New-Object byte[] {max_bytes}; $__ah_n = $__ah_fs.Read($__ah_buf, 0, {max_bytes}); Write-Output ([Convert]::ToBase64String($__ah_buf, 0, $__ah_n)); Write-Output (\"{END}:\" + $__ah_fs.Length) }} finally {{ $__ah_fs.Dispose() }}\n",
+            "Write-Output \"{BEGIN}\"\n$__ah_fs = [System.IO.File]::OpenRead({p})\ntry {{ $__ah_fs.Seek({offset}, [System.IO.SeekOrigin]::Begin) | Out-Null; $__ah_buf = New-Object byte[] {max_bytes}; $__ah_n = $__ah_fs.Read($__ah_buf, 0, {max_bytes}); $__ah_b64 = [Convert]::ToBase64String($__ah_buf, 0, $__ah_n, [System.Base64FormattingOptions]::InsertLineBreaks); foreach ($__ah_l in $__ah_b64.Split([char]10)) {{ Write-Output (\"{DATA}:\" + $__ah_l.TrimEnd([char]13)) }}; Write-Output (\"{END}:\" + $__ah_fs.Length) }} finally {{ $__ah_fs.Dispose() }}\n",
             p = ps_quote(path)
         ),
         Shell::Posix => {
             let q = sh_quote(path);
             let skip = offset.saturating_add(1);
             format!(
-                "echo {BEGIN}\ntail -c +{skip} -- {q} | head -c {max_bytes} | base64\necho \"{END}:$(wc -c < {q} | tr -d ' ')\"\n"
+                "echo {BEGIN}\ntail -c +{skip} -- {q} | head -c {max_bytes} | base64 | sed 's/^/{DATA}:/'\necho \"{END}:$(wc -c < {q} | tr -d ' ')\"\n"
             )
         }
     }
@@ -72,10 +73,17 @@ pub fn parse_read(output: &str) -> ToolResult<(Vec<u8>, u64)> {
     let Some(start) = before.lines().position(|l| l.trim() == BEGIN) else {
         return Err(ToolError::new("file_error", "the peer response is missing the begin marker"));
     };
-    let b64: String = before.lines().skip(start + 1).collect::<Vec<_>>().join("");
-    let b64: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut b64 = String::new();
+    for line in before.lines().skip(start + 1) {
+        let Some(rest) = line.trim().strip_prefix(DATA).and_then(|r| r.strip_prefix(':')) else {
+            continue;
+        };
+        if rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+            b64.push_str(rest);
+        }
+    }
     let bytes = STANDARD
-        .decode(b64)
+        .decode(&b64)
         .map_err(|e| ToolError::new("file_error", format!("bad base64 from peer: {e}")))?;
     Ok((bytes, size))
 }
@@ -102,15 +110,22 @@ mod tests {
         assert!(ps.contains("[System.IO.File]::WriteAllBytes('C:\\a b.txt', $__ah_bytes)"));
         let rd = read_script(Shell::PowerShell, Platform::Windows, "C:\\a.txt", 10, 4096);
         assert!(rd.contains("$__ah_fs.Seek(10, [System.IO.SeekOrigin]::Begin)"));
+        assert!(rd.contains("InsertLineBreaks"));
+        assert!(rd.contains("__AIRHAND_FILE_DATA__:"));
         assert!(rd.contains("__AIRHAND_FILE_END__"));
+        let rp = read_script(Shell::Posix, Platform::Linux, "/tmp/a", 10, 4096);
+        assert!(rp.contains("sed 's/^/__AIRHAND_FILE_DATA__:/'"));
     }
 
     #[test]
-    fn parse_read_decodes_base64_between_markers() {
-        let out = "echo hi\r\n__AIRHAND_FILE_BEGIN__\r\nQUJD\r\nREVG\r\n__AIRHAND_FILE_END__:7\r\n";
+    fn parse_read_decodes_base64_and_ignores_prompts_and_echoes() {
+        let out = "echo hi\r\n__AIRHAND_FILE_BEGIN__\r\nPS C:\\> $__ah_fs = [System.IO.File]::OpenRead('x')\r\n__AIRHAND_FILE_DATA__:QUJD\r\nOpenRead\r\n__AIRHAND_FILE_DATA__:REVG\r\nPS C:\\> Write-Output (\"__AIRHAND_FILE_DATA__:\" + $l)\r\n__AIRHAND_FILE_END__:7\r\n";
         let (bytes, size) = parse_read(out).unwrap();
         assert_eq!(bytes, b"ABCDEF");
         assert_eq!(size, 7);
+        let (bytes, size) = parse_read("__AIRHAND_FILE_BEGIN__\n__AIRHAND_FILE_END__:0\n").unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(size, 0);
         assert!(parse_read("nothing").is_err());
     }
 }

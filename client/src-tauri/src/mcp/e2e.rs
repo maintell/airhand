@@ -106,7 +106,7 @@ async fn mcp_e2e_tools_roundtrip() {
     // 键鼠输入
     let c = call(&server, "airhand_mouse_click", json!({"peer": peer, "x": 5, "y": 5})).await;
     assert_eq!(c["ok"], true);
-    let k = call(&server, "airhand_key", json!({"peer": peer, "combo": "shift"})).await;
+    let k = call(&server, "airhand_key", json!({"peer": peer, "combo": "esc"})).await;
     assert_eq!(k["ok"], true);
 
     // 文件往返

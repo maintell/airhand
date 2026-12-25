@@ -16,10 +16,8 @@ pub struct ExecState {
     pub shell: Shell,
 }
 
-const PROBE_MARKER: &str = "__AIRHAND_SHELL_PROBE__";
-
-pub fn probe_script() -> String {
-    format!("$PSVersionTable.PSVersion.Major; echo '{PROBE_MARKER}'\n")
+pub fn probe_script(marker: &str) -> String {
+    format!("$PSVersionTable.PSVersion.Major; echo '{marker}'\r")
 }
 
 pub fn parse_probe(output: &str, marker: &str) -> Option<Shell> {
@@ -165,7 +163,7 @@ impl Peer {
         }
         let term = self.terminal.open(120, 40).await?;
         let probe = marker("__AIRHAND_PROBE_");
-        self.terminal.write(term, &probe_script())?;
+        self.terminal.write(term, &probe_script(&probe))?;
         let mut acc = Accum::new(64 * 1024);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let shell = loop {
@@ -214,18 +212,21 @@ impl Peer {
         let state = self.ensure_exec_shell().await?;
         let marker = marker("__AIRHAND_EXEC_");
         let full = build_script(state.shell, script, &marker);
-        self.terminal.write(state.term, &full)?;
+        // 终端是伪终端：交互式 shell（PSReadLine 等）只把 CR 当成回车，`\n` 只是被插进命令行
+        let input = full.replace('\n', "\r");
+        self.terminal.write(state.term, &input)?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.min(300_000));
-        let mut acc = Accum::new(collect_limit + 256);
+        let mut acc = Accum::new(collect_limit + 4096);
         loop {
             let r = self.terminal.read(state.term, 200, 64 * 1024, cancel).await?;
             acc.push(&r.output);
-            if let Some((pos, code)) = split_marker(&acc.text, &marker) {
+            // 终端输出里夹着 ANSI 光标/颜色序列，标记行前面也可能有，所以先清理再找标记
+            let clean = strip_ansi(&acc.text);
+            if let Some((pos, code)) = split_marker(&clean, &marker) {
                 let code: i32 = code.parse().unwrap_or(1);
-                let body = acc.text[..pos].to_string();
-                let clean = strip_ansi(&body);
+                let body = clean[..pos].to_string();
                 let mut out = Accum::new(collect_limit);
-                out.push(&clean);
+                out.push(&body);
                 let (output, skipped) = out.finish();
                 return Ok(ExecOutcome { output, exit_code: Some(code), timed_out: false, truncated_bytes: acc.skipped + skipped });
             }

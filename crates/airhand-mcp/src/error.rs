@@ -40,6 +40,8 @@ pub type ToolResult<T> = Result<T, ToolError>;
 pub fn map_problem(p: Problem) -> ToolError {
     match p {
         Problem::InvalidCode => ToolError::new("invalid_code", "the control code is not 6 digits"),
+        Problem::NotConnected => ToolError::new("server_connecting", "the local controller is still connecting to the relay server")
+            .hint("retry in a moment"),
         Problem::CodeNotFound => ToolError::new("host_offline", "the control code is unknown or the host is offline")
             .hint("check the code on the host's Home screen and that Airhand is running there"),
         Problem::RateLimited => ToolError::new("rate_limited", "too many attempts; wait a moment and retry"),
