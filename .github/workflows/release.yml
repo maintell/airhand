@@ -260,7 +260,7 @@ jobs:
             target: x86_64-apple-darwin
     # Xcode 27 只有 Apple 芯片的机器：Intel 版在上面交叉编译。Xcode 27 的 SDK 仍然能编 x86_64（部署目标低于
     # macOS 27 即可，这里是 13）；C 依赖由 cc / cmake 按 --target 编（cmake-rs 会设 CMAKE_OSX_ARCHITECTURES）
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -405,7 +405,7 @@ jobs:
     name: iOS
     needs: prepare
     # 代码用到了新 SDK 的接口（如 allowBluetoothHFP），macos-15 默认的 Xcode 16.4 编不过；和开发时一样用 Xcode 27
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
