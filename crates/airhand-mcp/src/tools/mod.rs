@@ -90,9 +90,64 @@ pub fn b_prop(desc: &str) -> Value {
 
 /// 各模块的 `tools() -> Vec<ToolDef>` 汇总，顺序就是 `tools/list` 的顺序
 pub fn registry() -> Vec<ToolDef> {
-    Vec::new()
+    let mut all = Vec::with_capacity(22);
+    all.extend(peer::tools());
+    all.extend(terminal::tools());
+    all.extend(screen::tools());
+    all.extend(input::tools());
+    all.extend(clipboard::tools());
+    all.extend(files::tools());
+    all
 }
 
 pub fn find(name: &str) -> Option<ToolDef> {
     registry().into_iter().find(|t| t.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_has_all_22_tools_in_stable_order() {
+        let names: Vec<&str> = registry().iter().map(|t| t.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "airhand_peer_list",
+                "airhand_peer_connect",
+                "airhand_peer_status",
+                "airhand_peer_disconnect",
+                "airhand_terminal_open",
+                "airhand_terminal_write",
+                "airhand_terminal_read",
+                "airhand_terminal_resize",
+                "airhand_terminal_close",
+                "airhand_exec",
+                "airhand_displays",
+                "airhand_screenshot",
+                "airhand_mouse_move",
+                "airhand_mouse_click",
+                "airhand_mouse_drag",
+                "airhand_scroll",
+                "airhand_key",
+                "airhand_type_text",
+                "airhand_clipboard_get",
+                "airhand_clipboard_set",
+                "airhand_read_file",
+                "airhand_write_file",
+            ]
+        );
+        for t in registry() {
+            let schema = (t.schema)();
+            assert_eq!(schema["type"], "object", "{}", t.name);
+            assert_eq!(schema["additionalProperties"], false, "{}", t.name);
+            assert!(t.description.len() > 20, "{} description too short", t.name);
+            assert!(schema["properties"].is_object(), "{}", t.name);
+            if !matches!(t.name, "airhand_peer_list" | "airhand_peer_connect") {
+                assert_eq!(schema["properties"]["peer"]["type"], "string", "{}", t.name);
+                assert_eq!(schema["required"][0], "peer", "{}", t.name);
+            }
+        }
+    }
 }
