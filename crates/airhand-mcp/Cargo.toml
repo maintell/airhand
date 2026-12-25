@@ -1,0 +1,22 @@
+[package]
+name = "airhand-mcp"
+description = "Local MCP server for the Airhand desktop client: control a paired peer over the existing controller sessions"
+version = "0.5.8"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+airhand-proto = { path = "../airhand-proto" }
+airhand-link = { path = "../airhand-link", features = ["console"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+base64 = "0.23"
+rand = "0.9"
+tracing = "0.1"
+openh264 = "0.9"
+png = "0.18"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
