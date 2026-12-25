@@ -95,14 +95,14 @@ fn status(peers: Arc<PeerManager>, args: Value, _: Cancel) -> BoxFuture<ToolResu
     Box::pin(async move {
         let args = Args::new(args)?;
         let peer = peers.get(args.str("peer")?)?;
-        let desktop_open = peer.desktop.lock().await.is_some();
+        let desktop = { peer.desktop.lock().await.as_ref().map(|s| s.status_json()) };
         Ok(ToolOutput::json(json!({
             "peer": peer.handle,
             "code": peer.code,
             "host_name": peer.info.host_name,
             "os": peer.info.host_os,
             "terminal_alive": peer.terminal.alive(),
-            "desktop_open": desktop_open
+            "desktop": desktop
         })))
     })
 }

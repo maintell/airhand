@@ -13,6 +13,7 @@ use crate::error::{ToolError, ToolResult, map_problem};
 use crate::peer::desktop::DesktopSession;
 use crate::peer::terminal::TerminalSession;
 
+pub mod decode;
 pub mod desktop;
 pub mod exec;
 pub mod terminal;
@@ -210,6 +211,29 @@ impl PeerManager {
                 svc.disconnect(p.sid());
             }
         }
+    }
+
+    pub async fn ensure_desktop(&self, peer: &Peer) -> ToolResult<Arc<DesktopSession>> {
+        let mut slot = peer.desktop.lock().await;
+        if let Some(d) = slot.as_ref() {
+            return Ok(d.clone());
+        }
+        let svc = self.service().await?;
+        let guard = self.env.session_guard.map(|new| new());
+        let session = DesktopSession::new(svc.clone(), guard);
+        let opts = ConnectOptions {
+            host_key: Some(peer.host_key.clone()),
+            settings: session.settings(true),
+            ..ConnectOptions::default()
+        };
+        let info = svc
+            .connect(&peer.code, opts, session.clone(), Frontend::Browser)
+            .await
+            .map_err(map_problem)?;
+        session.bind(info.sid);
+        session.wait_hello(Duration::from_secs(10)).await?;
+        *slot = Some(session.clone());
+        Ok(session)
     }
 }
 

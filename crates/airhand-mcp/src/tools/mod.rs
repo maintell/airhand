@@ -1,4 +1,5 @@
 pub mod peer;
+pub mod screen;
 pub mod terminal;
 
 use std::future::Future;
