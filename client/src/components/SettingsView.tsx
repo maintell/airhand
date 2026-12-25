@@ -7,7 +7,7 @@
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、GitHub 仓库、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
+import { api, toProblem, type HostState, type McpStatus, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
 import { hostAction, trackAppearanceSave } from "../lib/actions";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
@@ -263,7 +263,80 @@ function GeneralPage() {
           </span>
         </Row>
       </Group>
+      {api.mcp && <McpGroup />}
     </>
+  );
+}
+
+function McpGroup() {
+  const t = useT();
+  const [status, setStatus] = useState<McpStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [shown, setShown] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+  useEffect(() => {
+    void api.mcp?.status().then(setStatus, () => setStatus(null));
+  }, []);
+  if (!api.mcp || !status) return null;
+  const run = (p: Promise<McpStatus>) => {
+    setBusy(true);
+    void p
+      .then(
+        (s) => setStatus(s),
+        (e) => setStatus({ ...status, error: String(e) }),
+      )
+      .finally(() => setBusy(false));
+  };
+  const copy = (key: string, value: string) => {
+    void navigator.clipboard?.writeText(value).then(() => {
+      setCopied(key);
+      window.setTimeout(() => setCopied((k) => (k === key ? null : k)), 1500);
+    });
+  };
+  const url = status.url ?? `http://127.0.0.1:${status.port}/mcp`;
+  return (
+    <Group title={t("settings.mcp")}>
+      <ToggleRow
+        title={t("settings.mcpEnable")}
+        desc={status.error ? <span role="alert">{status.error}</span> : t("settings.mcpHint")}
+        checked={status.enabled}
+        disabled={busy}
+        onChange={(on) => run(api.mcp!.setEnabled(on))}
+      />
+      {status.enabled && (
+        <>
+          <Row title={t("settings.mcpHttp")} desc={status.running ? t("settings.mcpRunning") : t("settings.mcpStopped")}>
+            <span className="row-value">{url}</span>
+            <button type="button" className="ghost-btn small" onClick={() => copy("url", url)}>
+              {copied === "url" ? t("settings.mcpCopied") : t("settings.mcpCopy")}
+            </button>
+          </Row>
+          <Row title={t("settings.mcpToken")}>
+            <span className="row-value">{shown ? status.token ?? "" : "••••••••••••"}</span>
+            <button type="button" className="ghost-btn small" onClick={() => setShown((s) => !s)}>
+              {t(shown ? "settings.mcpHide" : "settings.mcpShow")}
+            </button>
+            <button
+              type="button"
+              className="ghost-btn small"
+              disabled={!status.token}
+              onClick={() => status.token && copy("token", status.token)}
+            >
+              {copied === "token" ? t("settings.mcpCopied") : t("settings.mcpCopy")}
+            </button>
+            <button type="button" className="ghost-btn small" disabled={busy} onClick={() => run(api.mcp!.resetToken())}>
+              {t("settings.mcpReset")}
+            </button>
+          </Row>
+          <Row title={t("settings.mcpStdio")}>
+            <span className="row-value">{status.stdioCommand}</span>
+            <button type="button" className="ghost-btn small" onClick={() => copy("cmd", status.stdioCommand)}>
+              {copied === "cmd" ? t("settings.mcpCopied") : t("settings.mcpCopy")}
+            </button>
+          </Row>
+        </>
+      )}
+    </Group>
   );
 }
 

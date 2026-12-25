@@ -575,6 +575,23 @@ Windows 被控端需为所有用户安装 Airhand 和[虚拟显示器驱动](#�
 - 上下滑动、滚动外接鼠标滚轮或在触控板上双指滚动，查看前面的输出。程序请求鼠标时（如全屏模式的 Pi）会收到滚轮事件；其他全屏程序收到上下键。双指捏合改字号（会记住），长按（或者菜单里的**复制文字**）打开最近的输出，可以选中一段复制，也可以全部复制。粘贴在快捷键栏和菜单里
 - 返回首页不会断开，可以用首页卡片切换电脑。菜单里的**断开并保留全部终端**或首页卡片的**断开**会断开这台电脑的所有标签，下次打开时自动接回。**结束终端**只结束当前标签里的程序
 
+## 本地 MCP
+
+桌面客户端可以把一组操作暴露成本机 MCP 服务，让编码 Agent（Claude Code、Codex 等）操作已连接的对端电脑，用于开发和排查问题。默认关闭，在**设置 → 通用 → 本地 MCP** 打开**本地 MCP 服务**。提供两种接入方式，共用同一组 22 个工具（`airhand_peer_list`、`airhand_peer_connect`、`airhand_exec`、`airhand_screenshot`、`airhand_mouse_click`、`airhand_key`、`airhand_type_text`、`airhand_clipboard_get/set`、`airhand_read_file`、`airhand_write_file` 等）：
+
+- **stdio**：Agent 以子进程方式运行 `airhand mcp`（用安装目录里的 `airhand.exe` 路径；设置页可以复制完整命令）。不需要令牌。
+- **本机 HTTP**：`http://127.0.0.1:47531/mcp`（端口可在 `config.toml` 的 `[mcp] port` 修改），每个请求带 `Authorization: Bearer <访问令牌>`。令牌在设置页查看、复制或重置，重置后旧配置立即失效。
+
+首次连接某台设备仍按 Airhand 的规则来：已配对的设备直接按名称连接，没配对的要把对方屏幕上的 6 位配对码作为 `pairing` 参数传给 `airhand_peer_connect`。被控端的“仅允许观看”“允许远程终端”、谁在控制本机的列表和一键断开全部照常生效；远程终端和文件读写以对方登录用户的身份运行，需要管理员权限时仍会在对端弹 UAC。
+
+本地 MCP 只监听 `127.0.0.1`，拒绝带 `Origin` 的请求，关闭开关即断开所有由 MCP 建立的连接。令牌等同于远程控制权限，不要发给不信任的人。Agent 配置示例（stdio）：
+
+```json
+{ "mcpServers": { "airhand": { "command": "C:\\Program Files\\Airhand\\airhand.exe", "args": ["mcp"] } } }
+```
+
+HTTP 客户端填写上面的地址，并在请求头加 `Authorization: Bearer <令牌>`。
+
 ## 界面语言
 
 主窗口和托盘菜单支持**简体中文**和**英文**。默认跟随系统显示语言：系统是中文就用中文，否则用英文。可以在主窗口的设置 → 通用里的“Language / 语言”随时切换。选的语言记在 `config.toml` 里（`language`），以后一直用它；删掉这一项就重新跟随系统语言。

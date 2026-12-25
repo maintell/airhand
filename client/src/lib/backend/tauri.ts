@@ -10,6 +10,8 @@ import type {
   Backend,
   HostState,
   LocalHost,
+  McpApi,
+  McpStatus,
   PopoutFrames,
   SavedDevice,
   ServerConfig,
@@ -107,6 +109,11 @@ class DesktopConsole extends ConsoleLink implements Backend {
   readonly updates = updates;
   readonly serverSettings = serverSettings;
   readonly host = host;
+  readonly mcp: McpApi = {
+    status: () => invoke<McpStatus>("mcp_status"),
+    setEnabled: (on) => invoke<McpStatus>("mcp_set_enabled", { on }),
+    resetToken: () => invoke<McpStatus>("mcp_reset_token"),
+  };
 
   constructor() {
     super(() => invoke<string>("console_url"));

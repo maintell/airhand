@@ -575,6 +575,23 @@ On Home, select **Terminal**, enter the control code and click **Open terminal**
 - Swipe, use an external mouse wheel or scroll with two fingers on a trackpad to see earlier output. Programs that request mouse input (such as Pi in fullscreen mode) receive wheel events; other full-screen programs receive arrow keys. Pinch to change the text size (remembered), long-press (or **Copy text** in the menu) for a page with the recent output where you can select part of it or copy it all. Paste is on the key bar and in the menu
 - Back keeps the connection open. Use the home cards to switch computers. **Disconnect and keep all terminals** in the menu or **Disconnect** on the home card detaches all tabs on that computer. They resume automatically next time. **End terminal** ends only the selected tab
 
+## Local MCP
+
+The desktop client can expose a set of operations as a local MCP server so coding agents (Claude Code, Codex, etc.) can drive a connected peer computer for development and debugging. It is off by default; turn on **Local MCP server** in **Settings → General → Local MCP**. There are two entry points sharing the same 22 tools (`airhand_peer_list`, `airhand_peer_connect`, `airhand_exec`, `airhand_screenshot`, `airhand_mouse_click`, `airhand_key`, `airhand_type_text`, `airhand_clipboard_get/set`, `airhand_read_file`, `airhand_write_file`, …):
+
+- **stdio**: the agent runs `airhand mcp` as a subprocess (use the `airhand.exe` path in the install directory; Settings can copy the full command). No token needed.
+- **Local HTTP**: `http://127.0.0.1:47531/mcp` (change the port with `[mcp] port` in `config.toml`), with `Authorization: Bearer <access token>` on every request. Show, copy or reset the token in Settings; resetting invalidates old configurations immediately.
+
+The first connection to a device still follows Airhand's rules: paired devices connect by name, while an unpaired host needs the 6-digit pairing code shown on its screen passed as the `pairing` argument to `airhand_peer_connect`. The host's “View only”, “Allow remote terminal”, the “being controlled” list and disconnect-all keep working; remote terminal and file tools run as the host's signed-in user, so admin operations still raise UAC on the host.
+
+The local MCP server binds `127.0.0.1` only, rejects any request with an `Origin` header, and disconnects every MCP-opened session when switched off. The token grants remote control — don't share it. Example agent configuration (stdio):
+
+```json
+{ "mcpServers": { "airhand": { "command": "C:\\Program Files\\Airhand\\airhand.exe", "args": ["mcp"] } } }
+```
+
+For HTTP clients use the URL above with the header `Authorization: Bearer <token>`.
+
 ## Language
 
 The main window and the tray menu are available in **English** and **Simplified Chinese**. By default the client follows the system display language: Chinese if it is Chinese, English otherwise. Switch any time under Language / 语言 in Settings → General. The choice is saved in `config.toml` (`language`) and used from then on; delete that line to follow the system language again.

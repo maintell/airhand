@@ -869,6 +869,25 @@ export interface Backend {
   readonly serverSettings?: ServerSettings;
   /** 本机的被控端（只有桌面版；网页版的控制端不能被控制） */
   readonly host?: LocalHost;
+  /** 本地 MCP 服务（只有桌面版） */
+  readonly mcp?: McpApi;
+}
+
+/** 本地 MCP（见 src-tauri/src/mcp/mod.rs 的 McpStatus） */
+export interface McpStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  url: string | null;
+  token: string | null;
+  error: string | null;
+  stdioCommand: string;
+}
+
+export interface McpApi {
+  status(): Promise<McpStatus>;
+  setEnabled(on: boolean): Promise<McpStatus>;
+  resetToken(): Promise<McpStatus>;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */
