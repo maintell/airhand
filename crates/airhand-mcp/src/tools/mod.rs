@@ -1,3 +1,4 @@
+pub mod input;
 pub mod peer;
 pub mod screen;
 pub mod terminal;

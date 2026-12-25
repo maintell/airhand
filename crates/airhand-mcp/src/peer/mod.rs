@@ -16,6 +16,7 @@ use crate::peer::terminal::TerminalSession;
 pub mod decode;
 pub mod desktop;
 pub mod exec;
+pub mod keys;
 pub mod terminal;
 
 pub const MAX_PEERS: usize = 16;
