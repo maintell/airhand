@@ -1,5 +1,7 @@
 use crate::env::McpEnv;
 
+pub mod terminal;
+
 pub struct PeerManager {
     pub env: McpEnv,
 }
