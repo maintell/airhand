@@ -1,4 +1,5 @@
 pub mod peer;
+pub mod terminal;
 
 use std::future::Future;
 use std::pin::Pin;

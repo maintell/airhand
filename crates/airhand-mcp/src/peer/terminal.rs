@@ -192,6 +192,9 @@ impl TerminalSession {
     pub fn state(&self) -> &Arc<TerminalState> {
         &self.state
     }
+    pub fn term_exists(&self, term: u32) -> bool {
+        self.state.inner.lock().unwrap().terms.contains_key(&term)
+    }
     pub fn alive(&self) -> bool {
         self.state.closed().is_none()
     }

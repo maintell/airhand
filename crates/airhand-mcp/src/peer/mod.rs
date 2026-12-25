@@ -14,6 +14,7 @@ use crate::peer::desktop::DesktopSession;
 use crate::peer::terminal::TerminalSession;
 
 pub mod desktop;
+pub mod exec;
 pub mod terminal;
 
 pub const MAX_PEERS: usize = 16;
@@ -41,6 +42,8 @@ pub struct Peer {
     pub last_used: StdMutex<Instant>,
     pub terminal: Arc<TerminalSession>,
     pub desktop: Mutex<Option<Arc<DesktopSession>>>,
+    pub exec: Mutex<Option<exec::ExecState>>,
+    pub exec_busy: Mutex<()>,
 }
 
 impl Peer {
@@ -161,6 +164,8 @@ impl PeerManager {
             last_used: StdMutex::new(Instant::now()),
             terminal,
             desktop: Mutex::new(None),
+            exec: Mutex::new(None),
+            exec_busy: Mutex::new(()),
         });
         self.peers.lock().unwrap().insert(handle, peer.clone());
         Ok(peer)
