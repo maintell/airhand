@@ -324,7 +324,7 @@ async fn screen_camera(
 }
 
 /// 每个会话拿着的：macOS 在远程控制期间暂停 AWDL（本机控制别人也算，见 `awdl`）
-fn session_guard() -> Option<fn() -> console::SessionGuard> {
+pub(crate) fn session_guard() -> Option<fn() -> console::SessionGuard> {
     #[cfg(target_os = "macos")]
     return Some(|| Box::new(crate::awdl::session()));
     #[cfg(not(target_os = "macos"))]

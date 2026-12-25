@@ -26,6 +26,7 @@ mod clipfiles;
 mod config;
 mod console;
 mod devices;
+mod mcp;
 #[cfg(test)]
 mod e2e;
 mod ephemeral;
@@ -93,6 +94,8 @@ pub struct AppState {
     theme: Mutex<theme::Theme>,
     /// 控制台关闭再打开时沿用上次的控制端偏好。
     play_remote_sound: AtomicBool,
+    /// 本地 MCP 服务（设置 → 通用 → 本地 MCP，见 [`mcp`]）
+    mcp: mcp::McpRuntime,
 }
 
 #[cfg(windows)]
@@ -103,7 +106,7 @@ impl AppState {
         let connected = self.hub.borrow().service.is_some_and(|s| s.connected);
         let queued = matches!(
             msg,
-            ToAgent::SetTheme { .. } | ToAgent::SetPlayRemoteSound { .. }
+            ToAgent::SetTheme { .. } | ToAgent::SetPlayRemoteSound { .. } | ToAgent::SetMcp { .. }
         );
         match &self.services.lock().unwrap().host {
             Some(Hosting::Service(link)) if connected || queued => {
@@ -253,7 +256,7 @@ fn set_console_service(app: &AppHandle, on: bool) {
 
 /// 记下控制台新生成的身份。Windows 安装版：配置文件由服务里的被控端维护，经命名管道交给它写
 #[cfg_attr(not(windows), allow(unused_variables))]
-fn save_controller_key(sv: &Services, key: String) {
+pub(crate) fn save_controller_key(sv: &Services, key: String) {
     #[cfg(windows)]
     if let Some(Hosting::Service(link)) = &sv.host {
         link.send(winsvc::ipc::ToAgent::SaveControllerKey { key });
@@ -1233,6 +1236,10 @@ pub fn run() {
         std::process::exit(code);
     }
     init_logging();
+    // `airhand mcp`：本地 MCP 的 stdio 入口，不启动窗口/被控端，也不占单实例
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        std::process::exit(mcp::cli_stdio());
+    }
     // Windows：为所有用户安装的 Airhand 由系统服务运行被控端；仅为当前用户安装的（没有系统服务）和调试构建直接运行时
     // 一样，被控端在本进程里运行。发布版没有安装时不能运行，提示运行安装程序
     #[cfg(windows)]
@@ -1324,9 +1331,13 @@ pub fn run() {
             updater: Default::default(),
             theme: Mutex::new(config::settings().theme),
             play_remote_sound: AtomicBool::new(config::settings().play_remote_sound),
+            mcp: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             console_url,
+            mcp::mcp_status,
+            mcp::mcp_set_enabled,
+            mcp::mcp_reset_token,
             set_language,
             set_theme,
             wallpaper::wallpaper_load,
@@ -1450,6 +1461,7 @@ pub fn run() {
                     }
                 }
             });
+            mcp::auto_start(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {

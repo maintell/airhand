@@ -193,6 +193,16 @@ impl PeerManager {
         self.peers.lock().unwrap().remove(handle)
     }
 
+    /// 关闭全部 peer 的会话并清空句柄（应用关闭 MCP 服务 / 进程退出时）
+    pub fn disconnect_all(&self) {
+        let peers: Vec<Arc<Peer>> = self.peers.lock().unwrap().drain().map(|(_, p)| p).collect();
+        if let Some(svc) = self.service.get() {
+            for p in peers {
+                svc.disconnect(p.sid());
+            }
+        }
+    }
+
     pub fn list(&self) -> Vec<Arc<Peer>> {
         let mut peers: Vec<Arc<Peer>> = self.peers.lock().unwrap().values().cloned().collect();
         peers.sort_by(|a, b| b.created.cmp(&a.created));

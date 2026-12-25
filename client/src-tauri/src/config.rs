@@ -502,6 +502,67 @@ fn new_link(server: &str, fp: &str) -> Arc<LinkConfig> {
 
 /// 连接中转服务器用的配置：服务器地址与指纹，加上本机名称（被控端和控制端共用）。
 /// 每次连接前取一次：控制台里换了服务器之后就是新的（见 [`watch_link`]）
+/// 本地 MCP（`[mcp]`）：默认关闭的本机 MCP 服务
+pub const MCP_DEFAULT_PORT: u16 = 47531;
+
+/// `[mcp]` 段的当前值；令牌已解封成 64 位十六进制明文，解不开时为 None
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub token: Option<String>,
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn hex_token(token: &[u8]) -> String {
+    hex_bytes(token)
+}
+
+pub fn seal_mcp_token(token: &[u8; 32]) -> Result<String> {
+    secret::seal_bytes(token, secret::Kind::McpToken)
+}
+
+pub fn mcp_settings() -> McpConfig {
+    let doc = read_text().and_then(|t| t.parse::<DocumentMut>().ok());
+    let table = doc.as_ref().and_then(|d| d.get("mcp")).and_then(Item::as_table);
+    let enabled = table.and_then(|t| t.get("enabled")).and_then(Item::as_bool).unwrap_or(false);
+    let port = table
+        .and_then(|t| t.get("port"))
+        .and_then(Item::as_integer)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(MCP_DEFAULT_PORT);
+    let token = table.and_then(|t| t.get("token")).and_then(Item::as_str).and_then(|sealed| {
+        let raw = secret::open_bytes(sealed, secret::Kind::McpToken).ok()?;
+        if raw.len() != 32 {
+            return None;
+        }
+        Some(hex_bytes(&raw))
+    });
+    McpConfig { enabled, port, token }
+}
+
+/// 写入 `[mcp]`：enabled 必写；`sealed_token` 为 Some 时同时更新 token；没有 port 时补默认值
+pub fn save_mcp(enabled: bool, sealed_token: Option<&str>) -> Result<()> {
+    edit(|doc| {
+        if !matches!(doc.get("mcp"), Some(Item::Table(_))) {
+            doc["mcp"] = toml_edit::table();
+        }
+        let table = doc["mcp"].as_table_mut().expect("[mcp] is a table");
+        if !table.contains_key("port") {
+            table["port"] = toml_edit::value(i64::from(MCP_DEFAULT_PORT));
+        }
+        table["enabled"] = toml_edit::value(enabled);
+        if let Some(sealed) = sealed_token {
+            table["token"] = toml_edit::value(sealed);
+        }
+        Ok(())
+    })
+}
+
 pub fn link() -> Arc<LinkConfig> {
     LINK.borrow().clone()
 }
@@ -1993,6 +2054,8 @@ pub(crate) mod secret {
         Pairing,
         /// 控制台的身份密钥（Windows：用户的 DPAPI）
         ControllerKey,
+        /// 本地 MCP 的访问令牌（Windows：用户的 DPAPI）
+        McpToken,
     }
 
     #[cfg(windows)]
@@ -2001,6 +2064,7 @@ pub(crate) mod secret {
             Kind::HostKey => b"airhand host identity v1",
             Kind::Pairing => b"airhand pairing code v1",
             Kind::ControllerKey => b"airhand console identity v1",
+            Kind::McpToken => b"airhand local mcp token v1",
         }
     }
 
@@ -2123,6 +2187,34 @@ pub(crate) mod secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_config_roundtrip_preserves_comments_and_seals_token() {
+        let dir = std::env::temp_dir().join(format!("airhand-mcp-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "# my comment\nserver = \"127.0.0.1:4433\"\n").unwrap();
+        TEST_PATH.with(|p| *p.borrow_mut() = Some(path.clone()));
+        let token: [u8; 32] = [7u8; 32];
+        let sealed = seal_mcp_token(&token).unwrap();
+        save_mcp(true, Some(&sealed)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my comment"), "{text}");
+        assert!(text.contains("[mcp]") && text.contains("enabled = true"), "{text}");
+        let cfg = mcp_settings();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.port, MCP_DEFAULT_PORT);
+        assert_eq!(
+            cfg.token.as_deref(),
+            Some("0707070707070707070707070707070707070707070707070707070707070707")
+        );
+        save_mcp(false, None).unwrap();
+        let cfg = mcp_settings();
+        assert!(!cfg.enabled);
+        assert!(cfg.token.is_some());
+        TEST_PATH.with(|p| *p.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 第一次连上服务器时记下的指纹：跟着服务器地址走，再记只改值，文件被删掉重新生成时接着用
     #[test]

@@ -116,6 +116,11 @@ pub enum ToAgent {
     SetPlayRemoteSound {
         on: bool,
     },
+    /// 设置页的“本地 MCP 服务”：`token` 是已密封的新令牌（不改令牌时为 None）
+    SetMcp {
+        enabled: bool,
+        token: Option<String>,
+    },
     /// 主窗口的设置里的"结束远程后锁屏"（见 `crate::host::ending`）：写进 config.toml，马上生效
     SetLockOnEnd {
         on: bool,
@@ -421,6 +426,17 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgen
                 Err(e) => warn!("can't save the remote sound preference: {e}"),
             }
         }
+        ToAgent::SetMcp { enabled, token } => {
+            let r = tokio::task::spawn_blocking(move || {
+                crate::config::save_mcp(enabled, token.as_deref())
+            })
+            .await;
+            match r {
+                Ok(Ok(())) => debug!(enabled, "local MCP settings saved"),
+                Ok(Err(e)) => warn!("can't save the local MCP settings: {e:#}"),
+                Err(e) => warn!("can't save the local MCP settings: {e}"),
+            }
+        }
         ToAgent::SetLockOnEnd { on } => {
             let hub = hub.clone();
             let _ =
@@ -607,6 +623,7 @@ async fn run(
     let mut theme = None;
     let mut play_remote_sound = None;
     let mut update = None;
+    let mut mcp = None;
     loop {
         match open(&name) {
             Ok(pipe) => {
@@ -615,6 +632,7 @@ async fn run(
                     theme.take(),
                     play_remote_sound.take(),
                     update.take(),
+                    mcp.take(),
                 ];
                 if let Err(e) =
                     talk(pipe, &hub, &mut rx, &mut reads, &mut seen_running, first).await
@@ -641,6 +659,7 @@ async fn run(
                 ToAgent::SetTheme { .. } => theme = Some(msg),
                 ToAgent::SetPlayRemoteSound { .. } => play_remote_sound = Some(msg),
                 ToAgent::SetUpdate { .. } => update = Some(msg),
+                ToAgent::SetMcp { .. } => mcp = Some(msg),
                 _ => {}
             }
         }
@@ -734,7 +753,7 @@ async fn talk(
     rx: &mut mpsc::UnboundedReceiver<ToAgent>,
     reads: &mut mpsc::Receiver<TerminalRead>,
     seen_running: &mut bool,
-    first: [Option<ToAgent>; 4],
+    first: [Option<ToAgent>; 5],
 ) -> Result<()> {
     let (r, mut w) = tokio::io::split(pipe);
     let mut lines = BufReader::new(r).lines();
