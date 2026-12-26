@@ -87,10 +87,13 @@ pub fn n_prop(desc: &str) -> Value {
 pub fn b_prop(desc: &str) -> Value {
     json!({"type": "boolean", "description": desc})
 }
+pub fn str_list_prop(desc: &str) -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "description": desc})
+}
 
 /// 各模块的 `tools() -> Vec<ToolDef>` 汇总，顺序就是 `tools/list` 的顺序
 pub fn registry() -> Vec<ToolDef> {
-    let mut all = Vec::with_capacity(22);
+    let mut all = Vec::with_capacity(29);
     all.extend(peer::tools());
     all.extend(terminal::tools());
     all.extend(screen::tools());
@@ -109,7 +112,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_all_22_tools_in_stable_order() {
+    fn registry_has_all_29_tools_in_stable_order() {
         let names: Vec<&str> = registry().iter().map(|t| t.name).collect();
         assert_eq!(
             names,
@@ -126,12 +129,19 @@ mod tests {
                 "airhand_exec",
                 "airhand_displays",
                 "airhand_screenshot",
+                "airhand_zoom",
+                "airhand_cursor_position",
                 "airhand_mouse_move",
                 "airhand_mouse_click",
                 "airhand_mouse_drag",
+                "airhand_mouse_down",
+                "airhand_mouse_up",
                 "airhand_scroll",
                 "airhand_key",
+                "airhand_hold_key",
                 "airhand_type_text",
+                "airhand_release_all",
+                "airhand_wait",
                 "airhand_clipboard_get",
                 "airhand_clipboard_set",
                 "airhand_read_file",
@@ -144,10 +154,20 @@ mod tests {
             assert_eq!(schema["additionalProperties"], false, "{}", t.name);
             assert!(t.description.len() > 20, "{} description too short", t.name);
             assert!(schema["properties"].is_object(), "{}", t.name);
-            if !matches!(t.name, "airhand_peer_list" | "airhand_peer_connect") {
+            if !matches!(t.name, "airhand_peer_list" | "airhand_peer_connect" | "airhand_wait") {
                 assert_eq!(schema["properties"]["peer"]["type"], "string", "{}", t.name);
                 assert_eq!(schema["required"][0], "peer", "{}", t.name);
             }
         }
+        let click = (find("airhand_mouse_click").unwrap().schema)();
+        assert_eq!(click["properties"]["modifiers"]["type"], "array");
+        let drag = (find("airhand_mouse_drag").unwrap().schema)();
+        assert_eq!(drag["properties"]["modifiers"]["type"], "array");
+        let scroll = (find("airhand_scroll").unwrap().schema)();
+        assert_eq!(scroll["properties"]["modifiers"]["type"], "array");
+        let key = (find("airhand_key").unwrap().schema)();
+        assert_eq!(key["properties"]["repeat"]["type"], "integer");
+        let zoom = (find("airhand_zoom").unwrap().schema)();
+        assert_eq!(zoom["required"], json!(["peer", "x", "y", "width", "height"]));
     }
 }

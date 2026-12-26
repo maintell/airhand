@@ -36,6 +36,33 @@ pub fn downscale_rgb(src: &[u8], sw: u32, sh: u32, max_width: u32) -> (Vec<u8>, 
     (out, dw, dh)
 }
 
+pub fn crop_rgb(src: &[u8], sw: u32, sh: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    if w == 0 || h == 0 {
+        return Err("crop width and height must be positive".into());
+    }
+    let x_end = x.checked_add(w).ok_or("crop region overflows")?;
+    let y_end = y.checked_add(h).ok_or("crop region overflows")?;
+    if x_end > sw || y_end > sh {
+        return Err(format!("crop region ({x}, {y}, {w}x{h}) is outside {sw}x{sh}"));
+    }
+    let need = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("source image is too large")?;
+    if src.len() < need {
+        return Err(format!("source image has {} bytes, expected at least {need}", src.len()));
+    }
+    let row_bytes = (w as usize).checked_mul(3).ok_or("crop width is too large")?;
+    let out_len = row_bytes.checked_mul(h as usize).ok_or("crop region is too large")?;
+    let mut out = vec![0u8; out_len];
+    for row in 0..h as usize {
+        let src_start = ((y as usize + row) * sw as usize + x as usize) * 3;
+        let dst_start = row * row_bytes;
+        out[dst_start..dst_start + row_bytes].copy_from_slice(&src[src_start..src_start + row_bytes]);
+    }
+    Ok(out)
+}
+
 pub fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
@@ -61,6 +88,16 @@ mod tests {
         let (same, w, h) = downscale_rgb(&src, 4, 2, 0);
         assert_eq!((w, h), (4, 2));
         assert_eq!(same.len(), src.len());
+    }
+
+    #[test]
+    fn crop_copies_the_requested_pixels() {
+        // 3x2 image with a unique byte per pixel (r=g=b)
+        let src = [0u8, 1, 2, 3, 4, 5].into_iter().flat_map(|v| [v, v, v]).collect::<Vec<u8>>();
+        let out = crop_rgb(&src, 3, 2, 1, 1, 2, 1).unwrap();
+        assert_eq!(out, vec![4, 4, 4, 5, 5, 5]);
+        assert!(crop_rgb(&src, 3, 2, 2, 0, 2, 1).is_err());
+        assert!(crop_rgb(&src, 3, 2, 0, 0, 0, 1).is_err());
     }
 
     #[test]

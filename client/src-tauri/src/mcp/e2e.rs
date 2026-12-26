@@ -50,6 +50,21 @@ async fn call(server: &McpServer, name: &str, args: Value) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
 }
 
+async fn call_raw(server: &McpServer, name: &str, args: Value) -> Value {
+    let resp = server
+        .request(
+            &json!(1),
+            "tools/call",
+            &json!({"name": name, "arguments": args}),
+            Era::Legacy,
+            Cancel::new(),
+        )
+        .await;
+    assert!(resp.get("error").is_none(), "protocol error from {name}: {resp}");
+    assert!(resp["result"]["isError"] != json!(true), "tool {name} failed: {resp}");
+    resp["result"].clone()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn mcp_e2e_tools_roundtrip() {
@@ -103,11 +118,38 @@ async fn mcp_e2e_tools_roundtrip() {
     let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
     assert!(meta["width"].as_u64().unwrap() > 0 && meta["height"].as_u64().unwrap() > 0, "{meta}");
 
+    // zoom：局部原生分辨率裁剪
+    let zr = call_raw(&server, "airhand_zoom", json!({"peer": peer, "x": 0, "y": 0, "width": 64, "height": 32})).await;
+    let zcontent = zr["content"].as_array().expect("zoom content");
+    assert_eq!(zcontent[1]["type"], "image", "{zr}");
+    let zpng = base64::engine::general_purpose::STANDARD
+        .decode(zcontent[1]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(&zpng[..8], b"\x89PNG\r\n\x1a\n");
+    let zmeta: Value = serde_json::from_str(zcontent[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(zmeta["width"], 64, "{zmeta}");
+    assert_eq!(zmeta["height"], 32, "{zmeta}");
+
     // 键鼠输入
     let c = call(&server, "airhand_mouse_click", json!({"peer": peer, "x": 5, "y": 5})).await;
     assert_eq!(c["ok"], true);
+    let cm = call(&server, "airhand_mouse_click", json!({"peer": peer, "x": 5, "y": 5, "modifiers": ["shift"]})).await;
+    assert_eq!(cm["ok"], true);
+    let cp = call(&server, "airhand_cursor_position", json!({"peer": peer})).await;
+    assert_eq!(cp["known"], true, "{cp}");
+    assert!((cp["x"].as_i64().unwrap() - 5).abs() <= 1, "{cp}");
+    assert!((cp["y"].as_i64().unwrap() - 5).abs() <= 1, "{cp}");
+    assert_eq!(call(&server, "airhand_mouse_down", json!({"peer": peer, "x": 6, "y": 6})).await["ok"], true);
+    assert_eq!(call(&server, "airhand_mouse_up", json!({"peer": peer})).await["ok"], true);
+    assert_eq!(call(&server, "airhand_mouse_down", json!({"peer": peer, "x": 6, "y": 6})).await["ok"], true);
+    assert_eq!(call(&server, "airhand_release_all", json!({"peer": peer})).await["ok"], true);
     let k = call(&server, "airhand_key", json!({"peer": peer, "combo": "esc"})).await;
     assert_eq!(k["ok"], true);
+    let kr = call(&server, "airhand_key", json!({"peer": peer, "combo": "esc", "repeat": 2})).await;
+    assert_eq!(kr["repeat"], 2, "{kr}");
+    let hk = call(&server, "airhand_hold_key", json!({"peer": peer, "key": "shift", "duration_ms": 10})).await;
+    assert_eq!(hk["held_ms"], 10, "{hk}");
+    assert_eq!(call(&server, "airhand_wait", json!({"duration_ms": 5})).await["ok"], true);
 
     // 文件往返
     let path = std::env::temp_dir().join(format!("airhand-mcp-e2e-{}.txt", std::process::id()));

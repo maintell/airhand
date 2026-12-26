@@ -577,10 +577,12 @@ On Home, select **Terminal**, enter the control code and click **Open terminal**
 
 ## Local MCP
 
-The desktop client can expose a set of operations as a local MCP server so coding agents (Claude Code, Codex, etc.) can drive a connected peer computer for development and debugging. It is off by default; turn on **Local MCP server** in **Settings → General → Local MCP**. There are two entry points sharing the same 22 tools (`airhand_peer_list`, `airhand_peer_connect`, `airhand_exec`, `airhand_screenshot`, `airhand_mouse_click`, `airhand_key`, `airhand_type_text`, `airhand_clipboard_get/set`, `airhand_read_file`, `airhand_write_file`, …):
+The desktop client can expose a set of operations as a local MCP server so coding agents (Claude Code, Codex, etc.) can drive a connected peer computer for development and debugging. It is off by default; turn on **Local MCP server** in **Settings → General → Local MCP**. There are two entry points sharing the same 29 tools (`airhand_peer_list`, `airhand_peer_connect`, `airhand_exec`, `airhand_screenshot`, `airhand_zoom`, `airhand_cursor_position`, `airhand_mouse_click`, `airhand_mouse_drag`, `airhand_mouse_down/up`, `airhand_scroll`, `airhand_key`, `airhand_hold_key`, `airhand_type_text`, `airhand_wait`, `airhand_clipboard_get/set`, `airhand_read_file`, `airhand_write_file`, …):
 
 - **stdio**: the agent runs `airhand mcp` as a subprocess (use the `airhand.exe` path in the install directory; Settings can copy the full command). No token needed.
 - **Local HTTP**: `http://127.0.0.1:47531/mcp` (change the port with `[mcp] port` in `config.toml`), with `Authorization: Bearer <access token>` on every request. Show, copy or reset the token in Settings; resetting invalidates old configurations immediately.
+
+Clicks, drags and scrolls accept `modifiers` (`ctrl` / `shift` / `alt` / `meta`), `airhand_key` accepts `repeat`, `airhand_hold_key` holds keys and releases them automatically after the duration, `airhand_zoom` returns a region at native resolution, and `airhand_wait` pauses between actions so the UI can settle; `airhand_release_all` clears any keys or mouse buttons left held after an error.
 
 The first connection to a device still follows Airhand's rules: paired devices connect by name, while an unpaired host needs the 6-digit pairing code shown on its screen passed as the `pairing` argument to `airhand_peer_connect`. The host's “View only”, “Allow remote terminal”, the “being controlled” list and disconnect-all keep working; remote terminal and file tools run as the host's signed-in user, so admin operations still raise UAC on the host.
 

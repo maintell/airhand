@@ -100,6 +100,45 @@ pub fn parse_combo(combo: &str) -> ToolResult<Vec<InputEvent>> {
     Ok(events)
 }
 
+pub fn parse_modifiers(names: &[String]) -> ToolResult<Vec<&'static str>> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let Some(code) = modifier(name) else {
+            return Err(ToolError::invalid(format!("`{name}` isn't a modifier (use ctrl, shift, alt, meta)")));
+        };
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    Ok(out)
+}
+
+/// Keys to hold down together: every part may be a modifier or a normal key.
+pub fn parse_hold_keys(combo: &str) -> ToolResult<Vec<String>> {
+    let parts: Vec<&str> = combo.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(ToolError::invalid("empty key"));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        let code = if let Some(m) = modifier(part) {
+            m.to_string()
+        } else if let Some(k) = key_code(part) {
+            k
+        } else {
+            return Err(ToolError::invalid(format!("unknown key `{part}`")));
+        };
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    Ok(out)
+}
+
 pub fn mouse_button(name: &str) -> Option<MouseButton> {
     match name.trim().to_ascii_lowercase().as_str() {
         "left" => Some(MouseButton::Left),
@@ -140,5 +179,19 @@ mod tests {
         assert_eq!(key_code(",").as_deref(), Some("Comma"));
         assert!(parse_combo("p+ctrl").is_err());
         assert!(parse_combo("ctrl+nope").is_err());
+    }
+
+    #[test]
+    fn parses_modifier_lists_and_hold_keys() {
+        assert_eq!(
+            parse_modifiers(&["ctrl".into(), "shift".into(), "ctrl".into()]).unwrap(),
+            vec!["ControlLeft", "ShiftLeft"]
+        );
+        assert!(parse_modifiers(&["nope".into()]).is_err());
+        assert_eq!(parse_hold_keys("shift").unwrap(), vec!["ShiftLeft"]);
+        assert_eq!(parse_hold_keys("ctrl+shift").unwrap(), vec!["ControlLeft", "ShiftLeft"]);
+        assert_eq!(parse_hold_keys("ctrl+a").unwrap(), vec!["ControlLeft", "KeyA"]);
+        assert!(parse_hold_keys("").is_err());
+        assert!(parse_hold_keys("ctrl+nope").is_err());
     }
 }

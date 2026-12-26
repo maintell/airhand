@@ -61,6 +61,28 @@ impl Args {
                 .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a non-negative integer"))),
         }
     }
+    pub fn u32(&self, key: &str) -> ToolResult<u32> {
+        self.opt_u32(key)?
+            .ok_or_else(|| ToolError::invalid(format!("missing integer argument `{key}`")))
+    }
+    /// Accept either a string (`"ctrl+shift"` / `"ctrl,shift"`) or an array of strings.
+    pub fn str_list(&self, key: &str) -> ToolResult<Vec<String>> {
+        match self.get(key) {
+            None => Ok(Vec::new()),
+            Some(Value::String(s)) => {
+                Ok(s.split(|c| c == '+' || c == ',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+            }
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a list of strings")))
+                })
+                .collect(),
+            Some(_) => Err(ToolError::invalid(format!("`{key}` must be a string or a list of strings"))),
+        }
+    }
     pub fn bool_or(&self, key: &str, default: bool) -> ToolResult<bool> {
         match self.get(key) {
             None => Ok(default),
@@ -88,5 +110,12 @@ mod tests {
         assert!(a.bool_or("wait", false).unwrap());
         assert_eq!(a.str("missing").unwrap_err().code, "invalid_argument");
         assert!(Args::new(json!([1, 2])).is_err());
+        let a = Args::new(json!({"n": 7, "mods": ["ctrl", "shift"], "s": "alt+meta", "bad": 1})).unwrap();
+        assert_eq!(a.u32("n").unwrap(), 7);
+        assert!(a.u32("missing").is_err());
+        assert_eq!(a.str_list("mods").unwrap(), vec!["ctrl", "shift"]);
+        assert_eq!(a.str_list("s").unwrap(), vec!["alt", "meta"]);
+        assert!(a.str_list("missing").unwrap().is_empty());
+        assert!(a.str_list("bad").is_err());
     }
 }

@@ -234,7 +234,15 @@ impl PeerManager {
     pub async fn ensure_desktop(&self, peer: &Peer) -> ToolResult<Arc<DesktopSession>> {
         let mut slot = peer.desktop.lock().await;
         if let Some(d) = slot.as_ref() {
-            return Ok(d.clone());
+            if let Some((reason, retry)) = d.closed_status() {
+                if !retry {
+                    return Err(map_problem(reason));
+                }
+                // 会话被网络抖动等可恢复原因关闭：丢掉旧会话，下面重建
+                *slot = None;
+            } else {
+                return Ok(d.clone());
+            }
         }
         let svc = self.service().await?;
         let guard = self.env.session_guard.map(|new| new());
