@@ -121,7 +121,7 @@ A bare `airhand.exe` doesn't run without being installed: release builds ask you
 
 ## Updates
 
-Released builds of Airhand check GitHub Releases ([sqlpxc/airhand](https://github.com/sqlpxc/airhand/releases)) for new versions, tell you when there is one, and download and install it with one click. These options are under **Settings → Updates** in the main window (for Android and iOS see [Android](android.md#updates) and [iOS](ios.md#updates)):
+Airhand checks GitHub Releases ([maintell/airhand](https://github.com/maintell/airhand/releases)) for new versions, tells you when there is one, and downloads and installs it with one click. These options are under **Settings → Updates** in the main window (for Android and iOS see [Android](android.md#updates) and [iOS](ios.md#updates)):
 
 - **Channel**: **Stable** (the default) only updates to released versions; **Pre-release** also updates to versions being tested (`-rc.N`, marked Pre-release on GitHub): new features sooner, possibly unstable. Updates only go forward: switching from pre-release back to stable doesn't downgrade, you get the next stable version that's newer than yours
 - **Check automatically** (on by default): a minute after starting, then every 6 hours; **Check for updates now** works any time. It uses GitHub's API without signing in (60 requests per hour per IP). If GitHub needs a proxy, set `HTTPS_PROXY`; on Windows the system proxy settings work too
@@ -133,7 +133,7 @@ Released builds of Airhand check GitHub Releases ([sqlpxc/airhand](https://githu
   - Linux (deb): installed with `pkexec apt-get install` (a dialog asks for an administrator password), then Airhand reopens
   - Copies that can't update themselves (debug builds, not installed from a package): Update opens the release page to download it yourself
 - The channel, proxy and automatic checks are saved as `update_channel`, `update_proxy` and `check_updates` in `config.toml` (shared by all accounts when installed for all users). Downloads go to the temporary folder and are deleted on a later start
-- Only released builds (built by GitHub Actions) check for updates; your own builds don't by default and have no update options, see [Building → Updates](building.md#updates)
+- All builds check for updates by default, including your own builds; set `AIRHAND_UPDATE_REPO` to an empty string at build time to disable update checks, see [Building → Updates](building.md#updates)
 
 ## Configuration file
 

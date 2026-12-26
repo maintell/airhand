@@ -5,7 +5,7 @@ import UIKit
 // 检查更新（iOS）：从 GitHub Releases 查新版本，规则和桌面版（client/src-tauri/src/update/）、Android（core/Update.kt）一样：
 //
 // * 更新源：构建时的 AIRHAND_UPDATE_REPO（Info.plist 的 AirhandUpdateRepo）。发布流程设成仓库自己；
-//   自己构建、没有设置的不检查更新（发布的 IPA 里编译进去的是发布者的中转服务器）；
+//   没有设置时默认 project.yml 里的这个 fork 的现有仓库 maintell/airhand，设成空字符串时不检查更新（发布的 IPA 里编译进去的是发布者的中转服务器）；
 // * 通道：正式版（默认）只看正式发布的版本；预发布版也看 Pre-release（-rc.N），哪个新用哪个。只往新版本升级；
 // * 打开了"自动检查更新"（默认打开）时，回到 Airhand 时检查（最多 6 小时一次），找到了提示一次；
 // * iOS 不允许 App 自己安装别的 App：发布的 IPA 也没有正式签名，要用 Sideloadly、AltStore 或自己的证书重新签名才能装。
@@ -136,7 +136,8 @@ final class Updater {
     @ObservationIgnored private var lastAuto: Date?
     @ObservationIgnored private var announced: String?
 
-    /// 更新源：构建时的 AIRHAND_UPDATE_REPO，没有设置（或者格式不对）时为 nil：不检查更新
+    /// 更新源：AIRHAND_UPDATE_REPO（Info.plist 的 AirhandUpdateRepo，默认 maintell/airhand，见 project.yml）；
+    /// 空字符串（或格式不对）时为 nil：不检查更新
     static let repo: String? = {
         let v = ((Bundle.main.object(forInfoDictionaryKey: "AirhandUpdateRepo") as? String) ?? "").trimmingCharacters(in: .whitespaces)
         return UpdateCheck.validRepo(v) ? v : nil

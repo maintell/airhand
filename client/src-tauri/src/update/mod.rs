@@ -1,8 +1,9 @@
 //! 自动更新（桌面版）：从 GitHub Releases 查新版本，下载安装包，校验之后安装。
 //!
-//! * **更新源**：构建时的环境变量 `AIRHAND_UPDATE_REPO`（`owner/repo`，见 [`REPO`]）。发布流程
-//!   （`.github/workflows/release.yml`）把它设成仓库自己（`sqlpxc/airhand`），发布的客户端就从这个仓库的 Releases 更新。
-//!   没有设置时（自己构建的）不检查更新：发布的安装包里编译进去的是发布者的中转服务器，自己部署了服务器的人
+//! * **更新源**：GitHub 仓库 `owner/repo`（见 [`REPO`]）。构建时的环境变量 `AIRHAND_UPDATE_REPO` 可以覆盖，
+//!   没有设置时默认这个 fork 的仓库 `maintell/airhand`（[`DEFAULT_REPO`]）。发布流程
+//!   （`.github/workflows/release.yml`）把它设成仓库自己，发布的客户端就从这个仓库的 Releases 更新。
+//!   设成空字符串时不检查更新：发布的安装包里编译进去的是发布者的中转服务器，自己部署了服务器的人
 //!   装上它就连到别人的服务器上去了；
 //! * **通道**（[`Channel`]）：正式版（默认）只看正式发布的版本（GitHub 上没有标成 Pre-release、版本号不带 `-rc.N`）；
 //!   预发布版也看 Pre-release，哪个版本号大就用哪个。只往新版本升级：从预发布版换回正式版不会降级，
@@ -30,11 +31,15 @@ use crate::status::StatusHub;
 
 pub use install::{Target, open_url};
 
-/// 更新源：GitHub 仓库 `owner/repo`，构建时用环境变量 `AIRHAND_UPDATE_REPO` 指定（见模块说明）。
-/// 没有设置（或者是空的）时为 `None`：不检查更新
+/// 没有设置 `AIRHAND_UPDATE_REPO` 时默认的更新源（这个 fork 的现有仓库）
+pub const DEFAULT_REPO: &str = "maintell/airhand";
+
+/// 更新源：GitHub 仓库 `owner/repo`，构建时用环境变量 `AIRHAND_UPDATE_REPO` 覆盖（见模块说明）。
+/// 没有设置时用 [`DEFAULT_REPO`]；设成空字符串时为 `None`：不检查更新
 pub const REPO: Option<&str> = match option_env!("AIRHAND_UPDATE_REPO") {
-    Some(r) if !r.is_empty() => Some(r),
-    _ => None,
+    Some(r) if r.is_empty() => None,
+    Some(r) => Some(r),
+    None => Some(DEFAULT_REPO),
 };
 
 /// 空字符串表示直连；其余只接受 HTTPS 前缀，不接受凭据、查询参数、片段、转义和相对路径。
@@ -70,7 +75,7 @@ const _: () = assert!(
         Some(r) => repo_is_valid(r),
         None => true,
     },
-    "AIRHAND_UPDATE_REPO must be a GitHub repository like sqlpxc/airhand"
+    "AIRHAND_UPDATE_REPO must be a GitHub repository like maintell/airhand"
 );
 
 const fn repo_is_valid(s: &str) -> bool {
@@ -872,8 +877,19 @@ mod tests {
     }
 
     #[test]
+    fn repo_matches_build_setting() {
+        match option_env!("AIRHAND_UPDATE_REPO") {
+            None => assert_eq!(super::REPO, Some(DEFAULT_REPO)),
+            Some(r) if r.is_empty() => assert_eq!(super::REPO, None),
+            Some(r) => assert_eq!(super::REPO, Some(r)),
+        }
+    }
+
+    #[test]
     fn repo_names() {
         assert!(repo_is_valid("sqlpxc/airhand"));
+        assert!(repo_is_valid(DEFAULT_REPO));
+        assert_eq!(DEFAULT_REPO, "maintell/airhand");
         assert!(repo_is_valid("a-b_c/d.e"));
         for bad in [
             "", "airhand", "/airhand", "sqlpxc/", "a/b/c", "a/b?c", "a b/c",

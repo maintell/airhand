@@ -27,8 +27,9 @@ settings:
     # 编译时写进去的默认服务器和证书指纹（和桌面版、Android 一样，可以在设置里改）
     AIRHAND_SERVER: ""
     AIRHAND_SERVER_FP: ""
-    # 检查更新用的 GitHub 仓库（owner/repo，见 Airhand/Core/Updater.swift）。发布流程设成仓库自己；空的不检查更新
-    AIRHAND_UPDATE_REPO: ""
+    # 检查更新用的 GitHub 仓库（owner/repo，见 Airhand/Core/Updater.swift）。发布流程设成仓库自己；
+    # 没有设置时默认这个 fork 的现有仓库 maintell/airhand，设成空字符串时不检查更新
+    AIRHAND_UPDATE_REPO: "maintell/airhand"
     APP_GROUP: group.app.airhand.ios
 
 targets:

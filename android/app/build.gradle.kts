@@ -41,11 +41,13 @@ run {
     }
 }
 
-// 自动更新从哪个 GitHub 仓库的 Releases 取新版本（owner/repo，见 core/Update.kt）。发布流程设成仓库自己；
-// 没有设置时不检查更新：发布的 APK 里编译进去的是发布者的中转服务器，自己部署服务器的不该被它替换
-val updateRepo = setting("airhand.updateRepo", "AIRHAND_UPDATE_REPO")?.trim() ?: ""
+// 自动更新从哪个 GitHub 仓库的 Releases 取新版本（owner/repo，见 core/Update.kt）。
+// 发布流程设成仓库自己；没有设置时默认这个 fork 的现有仓库 maintell/airhand。
+// 设成空字符串时不检查更新：发布的 APK 里编译进去的是发布者的中转服务器，自己部署服务器的不该被它替换
+val updateRepo = ((findProperty("airhand.updateRepo") as String?) ?: System.getenv("AIRHAND_UPDATE_REPO"))?.trim()
+    ?: "maintell/airhand"
 require(updateRepo.isEmpty() || Regex("""[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+""").matches(updateRepo)) {
-    "AIRHAND_UPDATE_REPO must be a GitHub repository like sqlpxc/airhand, got $updateRepo"
+    "AIRHAND_UPDATE_REPO must be a GitHub repository like maintell/airhand, got $updateRepo"
 }
 val updatePublicKey = setting("airhand.updatePublicKey", "AIRHAND_UPDATE_PUBLIC_KEY")?.trim().orEmpty()
 require(updatePublicKey.isEmpty() || Regex("""[A-Za-z0-9+/]{122}==""").matches(updatePublicKey)) {

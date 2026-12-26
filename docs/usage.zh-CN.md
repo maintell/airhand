@@ -121,7 +121,7 @@ Windows 上用安装程序安装，可以为所有用户安装，也可以仅为
 
 ## 自动更新
 
-发布的 Airhand 从 GitHub Releases（[sqlpxc/airhand](https://github.com/sqlpxc/airhand/releases)）检查新版本，找到了就提示，点一下下载安装。这些选项在主窗口的**设置 → 更新**里（Android、iOS 见 [Android](android.zh-CN.md#更新)、[iOS](ios.zh-CN.md#更新)）：
+Airhand 从 GitHub Releases（[maintell/airhand](https://github.com/maintell/airhand/releases)）检查新版本，找到了就提示，点一下下载安装。这些选项在主窗口的**设置 → 更新**里（Android、iOS 见 [Android](android.zh-CN.md#更新)、[iOS](ios.zh-CN.md#更新)）：
 
 - **更新通道**：**正式版**（默认）只更新到正式发布的版本；**预发布版**也更新到正在测试的版本（`-rc.N`，GitHub 上标成 Pre-release 的），新功能来得早，可能不稳定。只往新版本升级：从预发布版换回正式版不会降级，等比现在新的正式版出来再升级
 - **自动检查更新**（默认打开）：启动 1 分钟后检查一次，之后每 6 小时一次；也可以随时点**立即检查更新**。用的是 GitHub 的 API，不用登录（每个 IP 每小时 60 次）。连 GitHub 要代理的话设置环境变量 `HTTPS_PROXY`，Windows 上也认系统的代理设置
@@ -133,7 +133,7 @@ Windows 上用安装程序安装，可以为所有用户安装，也可以仅为
   - Linux（deb）：用 `pkexec apt-get install` 安装（弹出输入管理员密码的对话框），装好后自动重新打开
   - 不能自己更新的（调试构建、不是用安装包装的）：“更新”打开发布页面，手动下载
 - 通道、加速源和自动检查记在 `config.toml` 的 `update_channel`、`update_proxy`、`check_updates` 里（为所有用户安装时本机所有账户共用）。下载的文件放在临时目录里，之后启动时删除
-- 只有发布的客户端（GitHub Actions 构建的）检查更新；自己构建的默认不检查，设置里也没有这些选项，见[构建 → 自动更新](building.zh-CN.md#自动更新)
+- 所有构建默认都会检查更新（包括自己构建的）；构建时把 `AIRHAND_UPDATE_REPO` 设成空字符串可关闭更新检查，见[构建 → 自动更新](building.zh-CN.md#自动更新)
 
 ## 配置文件
 

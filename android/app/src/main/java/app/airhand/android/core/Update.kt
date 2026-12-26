@@ -37,7 +37,7 @@ import java.security.MessageDigest
  * （client/src-tauri/src/update/）是同一套规则：
  *
  * * 更新源：构建时的 AIRHAND_UPDATE_REPO（`owner/repo`，BuildConfig.UPDATE_REPO）。发布流程设成仓库自己；
- *   自己构建、没有设置的不检查更新（发布的 APK 里编译进去的是发布者的中转服务器）；
+ *   没有设置时默认这个 fork 的现有仓库 maintell/airhand，设成空字符串时不检查更新（发布的 APK 里编译进去的是发布者的中转服务器）；
  * * 通道：正式版（默认）只看正式发布的版本；预发布版也看 Pre-release（-rc.N），哪个新用哪个。只往新版本升级；
  * * 打开了"自动检查更新"（默认打开）时，打开 Airhand 时检查（最多 6 小时一次）；设置里也可以马上检查；
  * * 编入公钥时用签名清单校验，检查和下载都可走加速源。否则只直连，用 GitHub 的 SHA-256 或 SHA256SUMS.txt。
@@ -572,7 +572,7 @@ class Updater(context: Context, private val settings: SettingsStore) {
         /** APK 不会有这么大：超过了就不是它 */
         internal const val MAX_SIZE = 512L shl 20
 
-        /** 更新源：构建时的 AIRHAND_UPDATE_REPO，没有设置（或者格式不对）时为 null：不检查更新 */
+        /** 更新源：未设置 AIRHAND_UPDATE_REPO 时默认 maintell/airhand；空字符串（或格式不对）时为 null：不检查更新 */
         val REPO: String? = BuildConfig.UPDATE_REPO.trim().takeIf { UpdateCheck.validRepo(it) }
 
         /** 现在的版本 */

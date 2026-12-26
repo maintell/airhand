@@ -157,14 +157,14 @@ Remote input maps to the phone like this: touch points and the left mouse button
 
 ## Updates
 
-Like on computers, Airhand checks GitHub Releases ([sqlpxc/airhand](https://github.com/sqlpxc/airhand/releases)) for new versions. The options are in Settings → About (on TVs, at the bottom of Settings):
+Like on computers, Airhand checks GitHub Releases ([maintell/airhand](https://github.com/maintell/airhand/releases)) for new versions. The options are in Settings → About (on TVs, at the bottom of Settings):
 
 - **Update channel**: **Stable** (the default) only updates to released versions; **Pre-release** also updates to versions being tested (`-rc.N`). Updates only go forward; switching back to stable doesn't downgrade
 - **Check automatically** (on by default): when Airhand opens, at most every 6 hours. When there's a new version, the phone's home screen says so once (tap Update to install it), and the TV shows it on the Settings button
 - **Update proxy** (builds with an update public key, including TVs): direct GitHub access by default. Choose GH-Proxy or a custom HTTPS prefix for both checks and downloads. The provider can see your IP, version and platform; see [Updates](usage.md#updates)
 - **Installing**: tap "Update to vX.Y.Z" to download the APK. Airhand verifies its size and SHA-256 against the signed manifest before handing it to the system installer. Builds without a public key only use GitHub directly and check its digest. The system asks once (the first time it also asks you to allow Airhand to "install unknown apps"; from Android 12, it may stop asking once Airhand has updated itself). Installing closes Airhand, ending remote sessions and screen sharing; open it again afterwards
 - The new APK must be signed with the same key as the installed one (released APKs always are); a copy you built with another key can't be updated over, and you're told to uninstall first and install from the release page. Debug builds (package name ending in `.debug`) don't update themselves and just open the release page
-- Only released APKs check for updates; your own builds have no update options by default, see [Building → Updates](building.md#updates)
+- All builds check for updates by default, including your own builds; set `AIRHAND_UPDATE_REPO` to an empty string at build time to disable update checks, see [Building → Updates](building.md#updates)
 
 ## TV
 
