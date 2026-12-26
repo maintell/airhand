@@ -577,12 +577,12 @@ Windows 被控端需为所有用户安装 Airhand 和[虚拟显示器驱动](#�
 
 ## 本地 MCP
 
-桌面客户端可以把一组操作暴露成本机 MCP 服务，让编码 Agent（Claude Code、Codex 等）操作已连接的对端电脑，用于开发和排查问题。默认关闭，在**设置 → 通用 → 本地 MCP** 打开**本地 MCP 服务**。提供两种接入方式，共用同一组 29 个工具（`airhand_peer_list`、`airhand_peer_connect`、`airhand_exec`、`airhand_screenshot`、`airhand_zoom`、`airhand_cursor_position`、`airhand_mouse_click`、`airhand_mouse_drag`、`airhand_mouse_down/up`、`airhand_scroll`、`airhand_key`、`airhand_hold_key`、`airhand_type_text`、`airhand_wait`、`airhand_clipboard_get/set`、`airhand_read_file`、`airhand_write_file` 等）：
+桌面客户端可以把一组操作暴露成本机 MCP 服务，让编码 Agent（Claude Code、Codex 等）操作已连接的对端电脑，用于开发和排查问题。默认关闭，在**设置 → 通用 → 本地 MCP** 打开**本地 MCP 服务**。提供两种接入方式，共用同一组 30 个工具（`airhand_peer_list`、`airhand_peer_connect`、`airhand_exec`、`airhand_screenshot`、`airhand_zoom`、`airhand_cursor_position`、`airhand_mouse_click`、`airhand_mouse_drag`、`airhand_mouse_down/up`、`airhand_scroll`、`airhand_key`、`airhand_hold_key`、`airhand_type_text`、`airhand_wait`、`airhand_actions`、`airhand_clipboard_get/set`、`airhand_read_file`、`airhand_write_file` 等）：
 
 - **stdio**：Agent 以子进程方式运行 `airhand mcp`（用安装目录里的 `airhand.exe` 路径；设置页可以复制完整命令）。不需要令牌。
 - **本机 HTTP**：`http://127.0.0.1:47531/mcp`（端口可在 `config.toml` 的 `[mcp] port` 修改），每个请求带 `Authorization: Bearer <访问令牌>`。令牌在设置页查看、复制或重置，重置后旧配置立即失效。
 
-点击、拖拽和滚动支持 `modifiers`（`ctrl` / `shift` / `alt` / `meta`），`airhand_key` 支持 `repeat`，`airhand_hold_key` 按住指定键并在时长后自动释放，`airhand_zoom` 返回局部原始分辨率截图，`airhand_wait` 可在动作之间等待界面稳定；`airhand_release_all` 用于异常后释放残留按键/鼠标按钮。
+点击、拖拽和滚动支持 `modifiers`（`ctrl` / `shift` / `alt` / `meta`），拖拽支持 `waypoints` 路径点，`airhand_key` 支持 `repeat`，`airhand_hold_key` 按住指定键并在时长后自动释放，`airhand_zoom` 返回局部原始分辨率截图，`airhand_wait` 可在动作之间等待界面稳定，`airhand_actions` 可一次执行有序的批量动作（移动/点击/拖拽/滚动/按键/输入/等待等）并在失败或取消时自动释放残留按键；`airhand_release_all` 用于异常后释放残留按键/鼠标按钮。`airhand_screenshot` 未指定 `max_width` 时保持原生分辨率，但超过 2560 像素长边会自动等比缩小。
 
 首次连接某台设备仍按 Airhand 的规则来：已配对的设备直接按名称连接，没配对的要把对方屏幕上的 6 位配对码作为 `pairing` 参数传给 `airhand_peer_connect`。被控端的“仅允许观看”“允许远程终端”、谁在控制本机的列表和一键断开全部照常生效；远程终端和文件读写以对方登录用户的身份运行，需要管理员权限时仍会在对端弹 UAC。
 

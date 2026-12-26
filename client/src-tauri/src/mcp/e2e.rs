@@ -150,6 +150,26 @@ async fn mcp_e2e_tools_roundtrip() {
     let hk = call(&server, "airhand_hold_key", json!({"peer": peer, "key": "shift", "duration_ms": 10})).await;
     assert_eq!(hk["held_ms"], 10, "{hk}");
     assert_eq!(call(&server, "airhand_wait", json!({"duration_ms": 5})).await["ok"], true);
+    let dr = call(&server, "airhand_mouse_drag", json!({
+        "peer": peer,
+        "from_x": 10, "from_y": 10, "to_x": 14, "to_y": 10,
+        "waypoints": [{"x": 12, "y": 10}],
+        "duration_ms": 30
+    }))
+    .await;
+    assert_eq!(dr["ok"], true, "{dr}");
+    let act = call(&server, "airhand_actions", json!({
+        "peer": peer,
+        "delay_ms": 1,
+        "steps": [
+            {"action": "move", "x": 5, "y": 5},
+            {"action": "click", "button": "left"},
+            {"action": "key", "combo": "esc"},
+            {"action": "wait", "duration_ms": 1}
+        ]
+    }))
+    .await;
+    assert_eq!(act["executed"], 4, "{act}");
 
     // 文件往返
     let path = std::env::temp_dir().join(format!("airhand-mcp-e2e-{}.txt", std::process::id()));

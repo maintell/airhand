@@ -17,6 +17,19 @@ pub fn decode_h264_keyframe(data: &[u8], width: u32, height: u32) -> Result<Vec<
     Ok(rgb)
 }
 
+/// 把 `sw × sh` 等比缩到长边不超过 `long_edge` 所需的 `max_width`（宽高相等时按宽算）
+pub fn fit_long_edge(sw: u32, sh: u32, long_edge: u32) -> u32 {
+    let long = sw.max(sh).max(1);
+    if long <= long_edge {
+        return sw;
+    }
+    if sw >= sh {
+        long_edge
+    } else {
+        (((sw as u64) * (long_edge as u64) + (long as u64) / 2) / (long as u64)).max(1) as u32
+    }
+}
+
 pub fn downscale_rgb(src: &[u8], sw: u32, sh: u32, max_width: u32) -> (Vec<u8>, u32, u32) {
     if max_width == 0 || sw <= max_width || sw == 0 || sh == 0 {
         return (src.to_vec(), sw, sh);
@@ -88,6 +101,14 @@ mod tests {
         let (same, w, h) = downscale_rgb(&src, 4, 2, 0);
         assert_eq!((w, h), (4, 2));
         assert_eq!(same.len(), src.len());
+    }
+
+    #[test]
+    fn fit_long_edge_caps_landscape_and_portrait() {
+        assert_eq!(fit_long_edge(1920, 1080, 2560), 1920);
+        assert_eq!(fit_long_edge(3840, 2160, 2560), 2560);
+        assert_eq!(fit_long_edge(1440, 3840, 2560), 960);
+        assert_eq!(fit_long_edge(2560, 1080, 2560), 2560);
     }
 
     #[test]

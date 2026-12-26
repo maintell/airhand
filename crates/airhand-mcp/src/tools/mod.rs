@@ -93,7 +93,7 @@ pub fn str_list_prop(desc: &str) -> Value {
 
 /// 各模块的 `tools() -> Vec<ToolDef>` 汇总，顺序就是 `tools/list` 的顺序
 pub fn registry() -> Vec<ToolDef> {
-    let mut all = Vec::with_capacity(29);
+    let mut all = Vec::with_capacity(30);
     all.extend(peer::tools());
     all.extend(terminal::tools());
     all.extend(screen::tools());
@@ -112,7 +112,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_all_29_tools_in_stable_order() {
+    fn registry_has_all_30_tools_in_stable_order() {
         let names: Vec<&str> = registry().iter().map(|t| t.name).collect();
         assert_eq!(
             names,
@@ -142,6 +142,7 @@ mod tests {
                 "airhand_type_text",
                 "airhand_release_all",
                 "airhand_wait",
+                "airhand_actions",
                 "airhand_clipboard_get",
                 "airhand_clipboard_set",
                 "airhand_read_file",
@@ -163,11 +164,16 @@ mod tests {
         assert_eq!(click["properties"]["modifiers"]["type"], "array");
         let drag = (find("airhand_mouse_drag").unwrap().schema)();
         assert_eq!(drag["properties"]["modifiers"]["type"], "array");
+        assert_eq!(drag["properties"]["waypoints"]["type"], "array");
         let scroll = (find("airhand_scroll").unwrap().schema)();
         assert_eq!(scroll["properties"]["modifiers"]["type"], "array");
         let key = (find("airhand_key").unwrap().schema)();
         assert_eq!(key["properties"]["repeat"]["type"], "integer");
         let zoom = (find("airhand_zoom").unwrap().schema)();
         assert_eq!(zoom["required"], json!(["peer", "x", "y", "width", "height"]));
+        let actions = (find("airhand_actions").unwrap().schema)();
+        assert_eq!(actions["properties"]["steps"]["type"], "array");
+        assert_eq!(actions["properties"]["steps"]["items"]["properties"]["action"]["type"], "string");
+        assert_eq!(actions["required"], json!(["peer", "steps"]));
     }
 }

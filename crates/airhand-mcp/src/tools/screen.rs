@@ -23,7 +23,7 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "airhand_screenshot",
             title: "Screenshot the peer's display",
-            description: "Capture a fresh PNG screenshot of one display (default: the currently selected one). Returns metadata (display, native width/height, image_width/image_height, scale) plus an image/png content block. Mouse tool coordinates are native display pixels (the `width`/`height` values). `max_width` scales the returned image down (0 = native).",
+            description: "Capture a fresh PNG screenshot of one display (default: the currently selected one). Returns metadata (display, native width/height, image_width/image_height, scale) plus an image/png content block. Mouse tool coordinates are native display pixels (the `width`/`height` values). `max_width` scales the returned image down (0 = native, automatically capped at a 2560 px longer edge so very large displays still fit model image limits).",
             read_only: true,
             destructive: false,
             open_world: true,
@@ -32,7 +32,7 @@ pub fn tools() -> Vec<ToolDef> {
                     json!({
                         "peer": s_prop("Peer handle"),
                         "display": i_prop("Display index from airhand_displays (default: current)"),
-                        "max_width": i_prop("Maximum width of the returned PNG in pixels; 0 = native (default 0)")
+                        "max_width": i_prop("Maximum width of the returned PNG in pixels; 0 = native, capped at a 2560 px longer edge (default 0)")
                     }),
                     &["peer"],
                 )
@@ -42,7 +42,7 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "airhand_zoom",
             title: "Zoom into a region of the peer's display",
-            description: "Capture a rectangular region of a display at native resolution (no downscaling). Coordinates are native display pixels; use airhand_screenshot/airhand_displays first, then zoom to inspect tiny text or controls without sending a huge full-screen image. Returns metadata plus an image/png content block the exact size of the region.",
+            description: "Capture a rectangular region of a display at native resolution (no downscaling). Coordinates are native display pixels; use airhand_screenshot/airhand_displays first, then zoom to inspect tiny text or controls without sending a huge full-screen image. Region sides are limited to 2560 px so the result fits model image limits. Returns metadata plus an image/png content block the exact size of the region.",
             read_only: true,
             destructive: false,
             open_world: true,

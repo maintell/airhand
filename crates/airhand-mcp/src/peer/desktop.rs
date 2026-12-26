@@ -293,7 +293,12 @@ impl DesktopSession {
         let (target, frame) = self.capture_frame(display, cancel).await?;
         let native_w = target.width.max(1);
         let native_h = target.height.max(1);
-        let (rgb, img_w, img_h) = decode::downscale_rgb(&frame.rgb, frame.width as u32, frame.height as u32, max_width);
+        let sw = frame.width as u32;
+        let sh = frame.height as u32;
+        // 未指定 max_width 时保持原生分辨率，但超过 2560 长边的 4K/5K 屏自动等比缩小，
+        // 避免超出模型图像限制被客户端直接拒绝。
+        let effective = if max_width == 0 && sw.max(sh) > 2560 { decode::fit_long_edge(sw, sh, 2560) } else { max_width };
+        let (rgb, img_w, img_h) = decode::downscale_rgb(&frame.rgb, sw, sh, effective);
         let png = decode::encode_png_rgb(img_w, img_h, &rgb).map_err(|e| ToolError::new("screenshot_failed", e))?;
         Ok(ScreenshotOut {
             display: target.index,
@@ -317,6 +322,10 @@ impl DesktopSession {
     ) -> ToolResult<ZoomOut> {
         if width == 0 || height == 0 {
             return Err(ToolError::invalid("zoom region width and height must be positive"));
+        }
+        if width.max(height) > 2560 {
+            return Err(ToolError::invalid("zoom region is too large (max 2560 px per side); request a smaller area or use airhand_screenshot")
+                .hint("zoom returns a full-resolution crop; keep one side at or under 2560 px"));
         }
         let (target, frame) = self.capture_frame(display, cancel).await?;
         let fw = frame.width as u32;
