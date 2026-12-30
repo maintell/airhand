@@ -3,21 +3,26 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use airhand_link::console::{self, MAX_MESSAGE, Setup, WsMessage};
 use airhand_link::secure::Identity;
 use airhand_link::LinkConfig;
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
-use axum::http::header::{HOST, ORIGIN};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use anyhow::Context as _;
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt, future};
+use hyper::body::Body as _;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -26,6 +31,8 @@ use tracing::{info, warn};
 
 use crate::control::ControlHttp;
 use crate::enroll::{self, DeviceConfig};
+
+const TENANT_TOKEN_FILE: &str = "tenant-token.txt";
 
 #[derive(Clone)]
 pub(crate) struct Runtime {
@@ -70,15 +77,7 @@ pub(crate) fn decode_uuid(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// 联系控制面时用的会话 Cookie 原文（整条 Cookie 头）。
-fn cookie_header(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(axum::http::header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| v.contains("airhand_control_session="))
-        .map(str::to_string)
-}
+
 
 fn err_json(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     let mut res = (
@@ -106,42 +105,156 @@ fn control_error(status: u16, value: &Value) -> Response {
 }
 
 pub(crate) struct Auth {
-    pub(crate) cookie: String,
-    pub(crate) csrf: String,
     pub(crate) token: String,
     pub(crate) tenant_id: [u8; 16],
 }
 
-impl V11App {
-    async fn me(&self, cookie: &str) -> Result<Value, Response> {
-        let (status, value) = self
-            .control
-            .read()
-            .await
-            .request("GET", "/api/v1/me", &[("cookie", cookie)], None)
-            .await
-            .map_err(|e| err_json(StatusCode::BAD_GATEWAY, "control_unreachable", e.to_string()))?;
-        if status != 200 {
-            return Err(control_error(status, &value));
+fn env_token() -> Option<String> {
+    std::env::var("AIRHAND_TENANT_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
         }
-        Ok(value)
+    }
+    out
+}
+
+impl V11App {
+    /// 本地租户 token：环境变量优先（外部管理），其次 data 目录的 tenant-token.txt。
+    fn local_token(&self) -> Option<(&'static str, String)> {
+        if let Some(t) = env_token() {
+            return Some(("env", t));
+        }
+        std::fs::read_to_string(self.data_dir.join(TENANT_TOKEN_FILE))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|t| ("local", t))
     }
 
-    async fn auth(&self, headers: &HeaderMap) -> Result<Auth, Response> {
-        let cookie = cookie_header(headers)
-            .ok_or_else(|| err_json(StatusCode::UNAUTHORIZED, "unauthorized", "login required"))?;
-        let me = self.me(&cookie).await?;
-        let csrf = me["csrfToken"].as_str().unwrap_or("").to_string();
+    fn token_managed(&self) -> bool {
+        env_token().is_some()
+    }
+
+    async fn client_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), Response> {
+        self.control
+            .read()
+            .await
+            .request(method, path, &[], body)
+            .await
+            .map_err(|e| err_json(StatusCode::BAD_GATEWAY, "control_unreachable", e.to_string()))
+    }
+
+    /// 控制面返回的本机状态，补充 token 来源与运行时配置。
+    async fn client_status(&self) -> Result<Value, Response> {
+        let (status, mut v) = self.client_request("GET", "/api/v1/client/me", None).await?;
+        if status != 200 {
+            return Err(control_error(status, &v));
+        }
+        if !v.is_object() {
+            v = json!({});
+        }
+        let rt = self.runtime().await;
+        let source = self.local_token().map(|(s, _)| s).unwrap_or("none");
+        let bound = v.get("tokenBound").and_then(Value::as_bool).unwrap_or(false);
+        let role = v.get("role").and_then(Value::as_str).unwrap_or("guest_user").to_string();
+        v["tokenSource"] = json!(source);
+        v["tokenPresent"] = json!(bound || source != "none");
+        v["tokenManaged"] = json!(self.token_managed());
+        v["enrolled"] = json!(true);
+        v["ready"] = json!(!rt.relay_endpoint.trim().is_empty());
+        v["controlPlaneName"] = json!(rt.control_plane_name);
+        v["relayEndpoint"] = json!(rt.relay_endpoint);
+        v["name"] = v
+            .get("name")
+            .cloned()
+            .filter(|x| !x.is_null())
+            .or_else(|| Some(json!(self.cfg.name)))
+            .unwrap_or(Value::Null);
+        v["loggedIn"] = json!(matches!(
+            role.as_str(),
+            "tenant_manager" | "agent_user" | "service_user" | "system_admin"
+        ));
+        v["sessionExpired"] = json!(false);
+        v["lastError"] = json!(null);
+        Ok(v)
+    }
+
+    async fn report_host(&self) {
+        let name = self.cfg.name.clone().unwrap_or_else(|| "Airhand Web".into());
+        let body = json!({
+            "displayName": name,
+            "hostname": std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| name.clone()),
+            "os": std::env::consts::OS,
+            "osVersion": format!("{} (web console)", std::env::consts::OS),
+            "windowsBuild": "",
+            "arch": std::env::consts::ARCH,
+            "clientVersion": env!("CARGO_PKG_VERSION"),
+            "network": [],
+            "posture": {},
+        });
+        match self.client_request("POST", "/api/v1/client/report", Some(&body)).await {
+            Ok((200, _)) => {}
+            Ok((st, v)) => warn!(status = st, "web client report failed: {v}"),
+            Err(_) => {}
+        }
+    }
+
+    /// 有本地 token 但控制面显示尚未绑定时（新部署/重置），自动验证并绑定一次。
+    async fn sync_token(&self) {
+        let Some((source, token)) = self.local_token() else { return };
+        let (status, me) = match self.client_request("GET", "/api/v1/client/me", None).await {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if status != 200 {
+            return;
+        }
+        if me.get("tokenBound").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let (st, res) = match self
+            .client_request("POST", "/api/v1/client/token", Some(&json!({"token": token})))
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if st == 200 {
+            let role_s = res.get("roleLabel").and_then(Value::as_str).unwrap_or("?").to_string();
+            let short_s = res.get("shortCode").and_then(Value::as_str).unwrap_or("?").to_string();
+            info!(source, role = %role_s, short_code = %short_s, "web client tenant token verified");
+        } else {
+            warn!(status = st, "web client tenant token verification failed: {res}");
+        }
+    }
+
+    pub(crate) async fn client_session_token(&self) -> Result<Auth, Response> {
         let (status, tok) = self
             .control
             .read()
             .await
-            .request(
-                "POST",
-                "/api/v1/web/token",
-                &[("cookie", &cookie), ("x-csrf-token", &csrf)],
-                Some(&json!({"deviceId": self.cfg.device_id})),
-            )
+            .request("POST", "/api/v1/client/session-token", &[], Some(&json!({})))
             .await
             .map_err(|e| err_json(StatusCode::BAD_GATEWAY, "control_unreachable", e.to_string()))?;
         if status != 200 {
@@ -149,14 +262,31 @@ impl V11App {
         }
         let token = tok["accessToken"].as_str().unwrap_or("").to_string();
         let tenant_id = tok["tenantId"].as_str().and_then(decode_uuid).ok_or_else(|| {
-            err_json(StatusCode::BAD_GATEWAY, "control_error", "web/token response missing tenantId")
+            err_json(StatusCode::BAD_GATEWAY, "control_error", "session-token response missing tenantId")
         })?;
-        Ok(Auth {
-            cookie,
-            csrf,
-            token,
-            tenant_id,
-        })
+        Ok(Auth { token, tenant_id })
+    }
+
+    /// 调用控制面 Agent API（使用租户 token 的 HTTP Header 认证）。
+    async fn agent_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), Response> {
+        let Some((_, token)) = self.local_token() else {
+            return Err(err_json(
+                StatusCode::UNAUTHORIZED,
+                "token_required",
+                "tenant token is required for AI Agent",
+            ));
+        };
+        self.control
+            .read()
+            .await
+            .request(method, path, &[("x-airhand-token", &token)], body)
+            .await
+            .map_err(|e| err_json(StatusCode::BAD_GATEWAY, "control_unreachable", e.to_string()))
     }
 
     async fn refresh_runtime(&self) -> anyhow::Result<()> {
@@ -278,15 +408,6 @@ impl V11App {
         Ok(true)
     }
 
-    /// 用浏览器 Cookie 头完成控制面登录态校验并换一个绑定本 web 设备的 UserToken（Agent 运行时用）。
-    pub(crate) async fn auth_cookie(&self, cookie: &str) -> Result<Auth, String> {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::COOKIE,
-            HeaderValue::from_str(cookie).map_err(|_| "invalid cookie header".to_string())?,
-        );
-        self.auth(&headers).await.map_err(|resp| format!("auth failed ({})", resp.status()))
-    }
 }
 
 /// 控制面反代过来的入口：`/api/*`、`/ws`、静态资源（SPA）。
@@ -296,8 +417,21 @@ pub fn router(app: Arc<V11App>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/api/config", get(api_config))
-        .route("/api/me", get(api_me))
-        .route("/api/targets", get(api_targets))
+        .route("/api/client/me", get(api_client_me))
+        .route("/api/client/status", get(api_client_me))
+        .route("/api/client/token", post(api_client_token_set).delete(api_client_token_clear))
+        .route("/api/client/tree", get(api_client_tree))
+        .route("/api/client/targets", get(api_client_targets))
+        .route("/api/client/report", post(api_client_report))
+        .route("/api/targets", get(api_client_targets))
+        .route("/api/agent/config", get(api_agent_config))
+        .route("/api/agent/conversations", get(api_agent_conversations).post(api_agent_create_conversation))
+        .route(
+            "/api/agent/conversations/{id}",
+            get(api_agent_conversation).delete(api_agent_delete_conversation),
+        )
+        .route("/api/agent/conversations/{id}/messages", post(api_agent_send))
+        .route("/api/agent/actions/{id}/{kind}", post(api_agent_action))
         .route("/ws", get(ws_upgrade))
         .route("/internal/agent/tools", get(crate::agent::tools))
         .route("/internal/agent/execute", post(crate::agent::execute))
@@ -318,49 +452,244 @@ async fn api_config(State(app): State<Arc<V11App>>) -> Response {
     .into_response()
 }
 
-async fn api_me(State(app): State<Arc<V11App>>, headers: HeaderMap) -> Response {
-    let Some(cookie) = cookie_header(&headers) else {
-        return err_json(StatusCode::UNAUTHORIZED, "unauthorized", "login required");
-    };
-    match app.me(&cookie).await {
-        Ok(v) => Json(json!({
-            "user": v.get("user").cloned().unwrap_or(Value::Null),
-            "roles": v.get("roles").cloned().unwrap_or(Value::Null),
-            "permissions": v.get("permissions").cloned().unwrap_or(Value::Null),
-            "csrfToken": v.get("csrfToken").cloned().unwrap_or(Value::Null),
-        }))
-        .into_response(),
+async fn api_client_me(State(app): State<Arc<V11App>>) -> Response {
+    match app.client_status().await {
+        Ok(v) => Json(v).into_response(),
         Err(resp) => resp,
     }
 }
 
-async fn api_targets(State(app): State<Arc<V11App>>, headers: HeaderMap) -> Response {
-    let auth = match app.auth(&headers).await {
-        Ok(a) => a,
+async fn api_client_token_set(State(app): State<Arc<V11App>>, Json(body): Json<Value>) -> Response {
+    let token = body
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if token.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "validation_error", "token is required");
+    }
+    let (status, value) = match app
+        .client_request("POST", "/api/v1/client/token", Some(&json!({"token": token})))
+        .await
+    {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
-    let bearer = format!("Bearer {}", auth.token);
-    let _ = (&auth.cookie, &auth.csrf);
+    if status != 200 {
+        return control_error(status, &value);
+    }
+    if !app.token_managed() {
+        if let Err(e) = enroll::write_private(&app.data_dir.join(TENANT_TOKEN_FILE), token.as_bytes()) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", format!("{e:#}"));
+        }
+    }
+    match app.client_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_client_token_clear(State(app): State<Arc<V11App>>) -> Response {
+    if app.token_managed() {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "token_managed",
+            "tenant token is managed by AIRHAND_TENANT_TOKEN",
+        );
+    }
     let (status, value) = match app
-        .control
-        .read()
+        .client_request("DELETE", "/api/v1/client/token", None)
         .await
-        .request(
-            "GET",
-            "/api/v1/device/targets",
-            &[("authorization", &bearer)],
-            None,
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if status != 200 {
+        return control_error(status, &value);
+    }
+    let _ = std::fs::remove_file(app.data_dir.join(TENANT_TOKEN_FILE));
+    match app.client_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct TreeQuery {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn api_client_tree(State(app): State<Arc<V11App>>, Query(query): Query<TreeQuery>) -> Response {
+    let path = match query.q.map(|q| q.trim().to_string()).filter(|q| !q.is_empty()) {
+        Some(q) => format!("/api/v1/client/tree?q={}", url_encode(&q)),
+        None => "/api/v1/client/tree".to_string(),
+    };
+    match app.client_request("GET", &path, None).await {
+        Ok((200, v)) => Json(v).into_response(),
+        Ok((st, v)) => control_error(st, &v),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_client_targets(State(app): State<Arc<V11App>>) -> Response {
+    match app.client_request("GET", "/api/v1/client/targets", None).await {
+        Ok((200, v)) => Json(v).into_response(),
+        Ok((st, v)) => control_error(st, &v),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_client_report(State(app): State<Arc<V11App>>) -> Response {
+    app.report_host().await;
+    match app.client_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_agent_config(State(app): State<Arc<V11App>>) -> Response {
+    match app.agent_request("GET", "/api/v1/agent/config", None).await {
+        Ok((200, v)) => Json(v).into_response(),
+        Ok((st, v)) => control_error(st, &v),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_agent_conversations(State(app): State<Arc<V11App>>) -> Response {
+    match app.agent_request("GET", "/api/v1/agent/conversations", None).await {
+        Ok((200, v)) => Json(v).into_response(),
+        Ok((st, v)) => control_error(st, &v),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_agent_create_conversation(
+    State(app): State<Arc<V11App>>,
+    Json(body): Json<Value>,
+) -> Response {
+    match app.agent_request("POST", "/api/v1/agent/conversations", Some(&body)).await {
+        Ok((200 | 201, v)) => Json(v).into_response(),
+        Ok((st, v)) => control_error(st, &v),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_agent_conversation(State(app): State<Arc<V11App>>, AxumPath(id): AxumPath<String>) -> Response {
+    if !valid_id(&id) {
+        return err_json(StatusCode::BAD_REQUEST, "validation_error", "invalid id");
+    }
+    match app
+        .agent_request("GET", &format!("/api/v1/agent/conversations/{id}"), None)
+        .await
+    {
+        Ok((200, v)) => Json(v).into_response(),
+        Ok((st, v)) => control_error(st, &v),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_agent_delete_conversation(
+    State(app): State<Arc<V11App>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !valid_id(&id) {
+        return err_json(StatusCode::BAD_REQUEST, "validation_error", "invalid id");
+    }
+    match app
+        .agent_request("DELETE", &format!("/api/v1/agent/conversations/{id}"), None)
+        .await
+    {
+        Ok((200 | 204, _)) => StatusCode::NO_CONTENT.into_response(),
+        Ok((st, v)) => control_error(st, &v),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_agent_action(
+    State(app): State<Arc<V11App>>,
+    AxumPath((id, kind)): AxumPath<(String, String)>,
+) -> Response {
+    if !valid_id(&id) || (kind != "confirm" && kind != "cancel") {
+        return err_json(StatusCode::BAD_REQUEST, "validation_error", "invalid action");
+    }
+    match app
+        .agent_request(
+            "POST",
+            &format!("/api/v1/agent/actions/{id}/{kind}"),
+            Some(&json!({})),
         )
+        .await
+    {
+        Ok((200, v)) => Json(v).into_response(),
+        Ok((st, v)) => control_error(st, &v),
+        Err(resp) => resp,
+    }
+}
+
+async fn api_agent_send(
+    State(app): State<Arc<V11App>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !valid_id(&id) {
+        return err_json(StatusCode::BAD_REQUEST, "validation_error", "invalid id");
+    }
+    let Some((_, token)) = app.local_token() else {
+        return err_json(
+            StatusCode::UNAUTHORIZED,
+            "token_required",
+            "tenant token is required for AI Agent",
+        );
+    };
+    let control = app.control.read().await.clone();
+    let path = format!("/api/v1/agent/conversations/{id}/messages");
+    let (status, content_type, incoming) = match control
+        .request_stream("POST", &path, &[("x-airhand-token", &token)], Some(&body))
         .await
     {
         Ok(v) => v,
         Err(e) => return err_json(StatusCode::BAD_GATEWAY, "control_unreachable", e.to_string()),
     };
     if status != 200 {
-        return control_error(status, &value);
+        return err_json(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            "control_error",
+            format!("agent message request failed (HTTP {status})"),
+        );
     }
-    let _ = auth.tenant_id;
-    Json(value).into_response()
+    let stream = futures_util::stream::unfold((incoming, false), |(mut body, done)| async move {
+        if done {
+            return None;
+        }
+        loop {
+            match std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        return Some((Ok::<Bytes, std::io::Error>(data), (body, false)));
+                    }
+                }
+                Some(Err(e)) => {
+                    return Some((Err(std::io::Error::other(e.to_string())), (body, true)));
+                }
+                None => return None,
+            }
+        }
+    });
+    let mut res = Response::new(Body::from_stream(stream));
+    res.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("text/event-stream; charset=utf-8")),
+    );
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    res
 }
 
 /// 与旧网页控制台相同的同源检查：允许同 Host，或经反代时的 X-Forwarded-Host / 配置的允许来源。
@@ -393,7 +722,7 @@ async fn ws_upgrade(
         warn!(%peer, origin = ?headers.get(ORIGIN), "rejected a WebSocket opened by another website");
         return StatusCode::FORBIDDEN.into_response();
     }
-    let auth = match app.auth(&headers).await {
+    let auth = match app.client_session_token().await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -429,7 +758,6 @@ async fn run_console(socket: WebSocket, app: Arc<V11App>, auth: Auth, peer: Sock
             return;
         }
     };
-    let _ = (&auth.cookie, &auth.csrf);
     info!(%peer, relay = %rt.relay_endpoint, device = %app.cfg.device_id, "console opened (v11)");
     let socket = socket
         .with(|m| future::ready(Ok::<_, axum::Error>(to_axum(m))))
@@ -529,6 +857,8 @@ pub async fn run(opts: V11Options) -> anyhow::Result<()> {
             if let Err(e) = refresh.refresh_runtime().await {
                 warn!("refreshing control plane config failed: {e:#}");
             }
+            refresh.sync_token().await;
+            refresh.report_host().await;
         }
     });
     let listener = TcpListener::bind(opts.listen).await?;
@@ -647,10 +977,9 @@ mod tests {
         assert!(same_origin(&h));
         h.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
         assert!(!same_origin(&h));
-        h.insert(axum::http::header::COOKIE, HeaderValue::from_static("a=1; airhand_control_session=xyz"));
-        assert!(cookie_header(&h).is_some());
-        h.insert(axum::http::header::COOKIE, HeaderValue::from_static("a=1"));
-        assert!(cookie_header(&h).is_none());
+        assert!(valid_id("abc-123"));
+        assert!(!valid_id("../etc"));
+        assert_eq!(url_encode("a b"), "a%20b");
         assert!(decode_uuid("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").is_some());
         assert!(decode_uuid("123").is_none());
     }

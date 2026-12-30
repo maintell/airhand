@@ -21,6 +21,9 @@ struct Opts {
     ca: PathBuf,
     data: PathBuf,
     name: String,
+    token: Option<String>,
+    identity: String,
+    remark: String,
 }
 
 fn parse_args(args: &[String]) -> Result<Opts> {
@@ -28,6 +31,9 @@ fn parse_args(args: &[String]) -> Result<Opts> {
     let mut ca = None;
     let mut data = PathBuf::from("/data");
     let mut name = format!("airhand-web-{}", hostname());
+    let mut token = None;
+    let mut identity = String::new();
+    let mut remark = String::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -47,6 +53,26 @@ fn parse_args(args: &[String]) -> Result<Opts> {
                 name = args.get(i + 1).cloned().context("missing value for --name")?;
                 i += 2;
             }
+            "--token" => {
+                token = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--token-file" => {
+                let path = PathBuf::from(args.get(i + 1).context("missing value for --token-file")?);
+                token = Some(std::fs::read_to_string(&path)
+                    .with_context(|| format!("can't read token file {}", path.display()))?
+                    .trim()
+                    .to_string());
+                i += 2;
+            }
+            "--identity" => {
+                identity = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--remark" => {
+                remark = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
             other => bail!("unknown enroll option: {other}"),
         }
     }
@@ -55,6 +81,9 @@ fn parse_args(args: &[String]) -> Result<Opts> {
         ca: ca.ok_or_else(|| anyhow::anyhow!("--ca <control-ca.pem> is required"))?,
         data,
         name,
+        token: token.filter(|s| !s.trim().is_empty()),
+        identity,
+        remark,
     })
 }
 
@@ -69,7 +98,57 @@ pub async fn run(args: &[String]) -> Result<()> {
     let opts = parse_args(args)?;
     let ca_pem = std::fs::read_to_string(&opts.ca)
         .with_context(|| format!("can't read control CA {}", opts.ca.display()))?;
-    let http = ControlHttp::new(&opts.control_url, &ca_pem)?;
+    enroll_with(
+        &opts.control_url,
+        &ca_pem,
+        &opts.data,
+        &opts.name,
+        opts.token.as_deref(),
+        &opts.identity,
+        &opts.remark,
+    )
+    .await
+}
+
+/// 容器/服务部署时从环境变量自动以 GuestUser 接入并保存 device.json（无设备身份时）：
+/// `AIRHAND_CONTROL_URL`、`AIRHAND_CONTROL_CA`（PEM 文件路径或 PEM 文本）、可选
+/// `AIRHAND_TENANT_TOKEN`、`AIRHAND_IDENTITY`、`AIRHAND_REMARK`、`AIRHAND_NAME`。
+pub async fn ensure_from_env(data_dir: &Path) -> Result<bool> {
+    if data_dir.join("device.json").is_file() {
+        return Ok(false);
+    }
+    let Some(url) = std::env::var("AIRHAND_CONTROL_URL").ok().filter(|v| !v.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let Some(ca_raw) = std::env::var("AIRHAND_CONTROL_CA").ok().filter(|v| !v.trim().is_empty()) else {
+        bail!("AIRHAND_CONTROL_URL is set but AIRHAND_CONTROL_CA is missing");
+    };
+    let ca_pem = if ca_raw.contains("BEGIN CERTIFICATE") {
+        ca_raw
+    } else {
+        std::fs::read_to_string(&ca_raw)
+            .with_context(|| format!("can't read AIRHAND_CONTROL_CA file {ca_raw}"))?
+    };
+    let name = std::env::var("AIRHAND_NAME").unwrap_or_else(|_| format!("airhand-web-{}", hostname()));
+    let token = std::env::var("AIRHAND_TENANT_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    let identity = std::env::var("AIRHAND_IDENTITY").unwrap_or_default();
+    let remark = std::env::var("AIRHAND_REMARK").unwrap_or_default();
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("can't create {}", data_dir.display()))?;
+    enroll_with(&url, &ca_pem, data_dir, &name, token.as_deref(), &identity, &remark).await?;
+    Ok(true)
+}
+
+async fn enroll_with(
+    control_url: &str,
+    ca_pem: &str,
+    data: &Path,
+    name: &str,
+    token: Option<&str>,
+    identity: &str,
+    remark: &str,
+) -> Result<()> {
+    let http = ControlHttp::new(control_url, ca_pem)?;
 
     // 1. 本地密钥与 CSR（P-256） + 审计公钥（Ed25519）
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
@@ -98,9 +177,14 @@ pub async fn run(args: &[String]) -> Result<()> {
         "hostname": hostname,
         "os": os,
         "osVersion": "",
+        "windowsBuild": "",
         "arch": arch,
+        "network": [],
         "clientVersion": env!("CARGO_PKG_VERSION"),
-        "displayName": opts.name,
+        "displayName": name,
+        "autoApprove": true,
+        "identity": identity.trim(),
+        "remark": remark.trim(),
     });
 
     // 2. 挑战
@@ -118,7 +202,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     let proof_msg = format!("airhand-enroll-v1\n{challenge_id}\n{nonce}");
     let proof = key.sign(proof_msg.as_bytes())?;
 
-    // 3. 提交注册
+    // 3. 提交注册（autoApprove：直接以 GuestUser 接入，无需管理员审批）
     let mut submit = base_body;
     submit["challengeId"] = json!(challenge_id);
     submit["nonce"] = json!(nonce);
@@ -134,12 +218,11 @@ pub async fn run(args: &[String]) -> Result<()> {
         .as_str()
         .context("enrollmentId missing")?
         .to_string();
-    println!(
-        "enrollment {enrollment_id} submitted for web device '{}' — approve it in the admin console (/admin/enrollments)…",
-        opts.name
-    );
+    if submitted["status"] != json!("approved") {
+        println!("enrollment {enrollment_id} submitted for web device '{name}' (auto-approving)…");
+    }
 
-    // 4. 轮询审批（最多 30 分钟）
+    // 4. 轮询结果（autoApprove 时通常第一次就是 approved）
     let poll_msg = format!("airhand-enroll-poll-v1\n{enrollment_id}");
     let poll_proof = B64.encode(key.sign(poll_msg.as_bytes())?);
     let path = format!("/api/v1/enrollments/{enrollment_id}/poll");
@@ -157,7 +240,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 if tokio::time::Instant::now() >= deadline {
                     bail!("timed out waiting for enrollment approval");
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
             "denied" => bail!(
                 "enrollment denied: {}",
@@ -174,28 +257,55 @@ pub async fn run(args: &[String]) -> Result<()> {
         .context("certificatePem missing")?
         .to_string();
     let device_ca_pem = approved["deviceCaPem"].as_str().unwrap_or("").to_string();
-    let control_ca_pem = approved["controlPlaneCaPem"].as_str().unwrap_or(&ca_pem).to_string();
+    let control_ca_pem = approved["controlPlaneCaPem"].as_str().unwrap_or(ca_pem).to_string();
 
-    std::fs::create_dir_all(&opts.data)
-        .with_context(|| format!("can't create {}", opts.data.display()))?;
-    write_private(&opts.data.join("device-cert.pem"), cert_pem.as_bytes())?;
-    write_private(&opts.data.join("device-key.pem"), key_pem.as_bytes())?;
-    write_private(&opts.data.join("device-ca.pem"), device_ca_pem.as_bytes())?;
-    write_private(&opts.data.join("control-ca.pem"), control_ca_pem.as_bytes())?;
-    write_private(&opts.data.join("audit.key"), &audit_pkcs8)?;
+    std::fs::create_dir_all(data)
+        .with_context(|| format!("can't create {}", data.display()))?;
+    write_private(&data.join("device-cert.pem"), cert_pem.as_bytes())?;
+    write_private(&data.join("device-key.pem"), key_pem.as_bytes())?;
+    write_private(&data.join("device-ca.pem"), device_ca_pem.as_bytes())?;
+    write_private(&data.join("control-ca.pem"), control_ca_pem.as_bytes())?;
+    write_private(&data.join("audit.key"), &audit_pkcs8)?;
     let device_doc = json!({
-        "controlUrl": opts.control_url,
+        "controlUrl": control_url,
         "deviceId": device_id,
         "certFile": "device-cert.pem",
         "keyFile": "device-key.pem",
         "deviceCaFile": "device-ca.pem",
         "controlCaFile": "control-ca.pem",
-        "name": opts.name,
+        "name": name,
     });
-    write_private(&opts.data.join("device.json"), device_doc.to_string().as_bytes())?;
+    write_private(&data.join("device.json"), device_doc.to_string().as_bytes())?;
+
+    // 5. 可选：绑定租户 token 提权（保存到 tenant-token.txt，0600；运行时优先 AIRHAND_TENANT_TOKEN 环境变量）
+    if let Some(token) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        let client = ControlHttp::with_client_cert(control_url, &control_ca_pem, &cert_pem, &key_pem)?;
+        let (status, res) = client
+            .request(
+                "POST",
+                "/api/v1/client/token",
+                &[],
+                Some(&json!({"token": token})),
+            )
+            .await?;
+        if status != 200 {
+            bail!("token binding failed ({status}): {res}");
+        }
+        write_private(&data.join("tenant-token.txt"), token.as_bytes())?;
+        println!(
+            "bound tenant token: role={} shortCode={}",
+            res["roleLabel"].as_str().unwrap_or("?"),
+            res["shortCode"].as_str().unwrap_or("?")
+        );
+    }
     println!(
         "{}",
-        serde_json::json!({"deviceId": device_id, "data": opts.data, "ok": true})
+        serde_json::json!({
+            "deviceId": device_id,
+            "shortCode": approved["shortCode"].as_str().unwrap_or(""),
+            "data": data,
+            "ok": true
+        })
     );
     Ok(())
 }

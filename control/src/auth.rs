@@ -48,6 +48,8 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "relays.read",
     "console.connect",
     "agent.use",
+    "tokens.read",
+    "tokens.write",
 ];
 
 /// 启动时补齐系统角色的默认权限（新增权限如 `console.connect` / `agent.use` 不会随升级自动出现在旧库里）
@@ -355,6 +357,85 @@ impl FromRequestParts<Arc<AppState>> for AdminAuth {
         let user = AuthUser::from_request_parts(parts, state).await?;
         user.check_csrf(&method, &parts.headers)?;
         Ok(AdminAuth(user))
+    }
+}
+
+/// 客户端 AI Agent 鉴权：既支持管理后台 Cookie 会话（保留 CSRF），也支持
+/// ServiceUser / SystemAdmin 租户 token 的 HTTP Header（X-Airhand-Token 或 Authorization: Bearer）。
+pub struct AgentAuth(pub AuthUser);
+
+impl FromRequestParts<Arc<AppState>> for AgentAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(token) = cookie_token(&parts.headers) {
+            let conn = state.db.lock();
+            if let Some(user) = load_session(&conn, &token).map_err(ApiError::from)? {
+                drop(conn);
+                user.check_csrf(&parts.method, &parts.headers)?;
+                return Ok(AgentAuth(user));
+            }
+        }
+        let raw = parts
+            .headers
+            .get("x-airhand-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                parts
+                    .headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .ok_or_else(|| ApiError::unauthorized("login or token required"))?;
+        let conn = state.db.lock();
+        let binding = crate::client_access::token_principal_by_plaintext(&conn, &raw)?
+            .ok_or_else(|| ApiError::unauthorized("invalid, expired or revoked token"))?;
+        if !matches!(
+            binding.role,
+            crate::client_access::ClientRole::ServiceUser | crate::client_access::ClientRole::SystemAdmin
+        ) {
+            return Err(ApiError::forbidden("AI Agent requires ServiceUser or SystemAdmin"));
+        }
+        let creator: Option<String> = conn
+            .query_row(
+                "SELECT user_id FROM api_tokens WHERE id=?1",
+                [&binding.token_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(user_id) = creator else {
+            return Err(ApiError::unauthorized("token has no owner account"));
+        };
+        let (tenant_id, email, display_name): (String, String, String) = conn
+            .query_row(
+                "SELECT tenant_id, email, display_name FROM users WHERE id=?1 AND status='active'",
+                [&user_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::unauthorized("token owner account is not active"))?;
+        Ok(AgentAuth(AuthUser {
+            user_id,
+            tenant_id,
+            email,
+            display_name: if binding.identity.trim().is_empty() { display_name } else { binding.identity.clone() },
+            roles: vec![binding.role.as_str().to_string()],
+            permissions: vec!["*".to_string(), "agent.use".to_string()],
+            session_id: binding.token_id.clone(),
+            csrf_token: String::new(),
+            step_up_until: None,
+        }))
     }
 }
 

@@ -133,6 +133,76 @@ impl ControlHttp {
         }
     }
 
+    /// 流式请求：返回状态码、Content-Type 和未读完的响应体（用于 SSE 透传）。
+    pub async fn request_stream(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(u16, String, Incoming)> {
+        let method: Method = method.parse().context("invalid HTTP method")?;
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let addr = (self.host.as_str(), self.port);
+        let tcp = TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("can't connect to control plane {}:{}", self.host, self.port))?;
+        let _ = tcp.set_nodelay(true);
+        let (status, content_type, body) = if self.scheme == "https" {
+            let cfg = self.tls.clone().context("missing TLS config")?;
+            let domain = ServerName::try_from(self.host.clone()).context("invalid control hostname")?;
+            let tls = TlsConnector::from(cfg)
+                .connect(domain, tcp)
+                .await
+                .context("control plane TLS handshake failed")?;
+            self.exchange_stream(TokioIo::new(tls), method, path, headers, payload).await?
+        } else {
+            self.exchange_stream(TokioIo::new(tcp), method, path, headers, payload).await?
+        };
+        Ok((status, content_type, body))
+    }
+
+    async fn exchange_stream<I>(
+        &self,
+        io: I,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        payload: String,
+    ) -> Result<(u16, String, Incoming)>
+    where
+        I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let (mut sender, conn) = http1::handshake(io).await.context("HTTP handshake failed")?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("{}:{}", self.host, self.port))
+            .header("accept", "text/event-stream, application/json");
+        let has_content_type = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        if !payload.is_empty() && !has_content_type {
+            builder = builder.header("content-type", "application/json");
+        }
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        let req = builder
+            .body(BytesBody(Some(Bytes::from(payload))))
+            .context("building control request")?;
+        let resp = sender.send_request(req).await.context("control request failed")?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        Ok((status, content_type, resp.into_body()))
+    }
+
     async fn exchange<I>(
         &self,
         io: I,

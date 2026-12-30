@@ -116,6 +116,18 @@ pub struct DeviceSettings {
     pub token_expires_at_ms: Option<i64>,
     pub user_email: Option<String>,
     pub user_display_name: Option<String>,
+    /// 6 位数字设备 ID（无前置 0）
+    pub short_code: String,
+    /// 客户端角色：guest_user / tenant_user / tenant_manager / agent_user / service_user / system_admin
+    pub role: String,
+    pub role_label: String,
+    pub identity: String,
+    pub remark: String,
+    pub tenant_name: String,
+    /// 授权租户列表 JSON（AgentUser 用）
+    pub authorized_tenants_json: String,
+    /// 本地填写的租户 token（DPAPI 加密）；注册表 Provisioning\TenantToken 优先
+    pub client_token_sealed: Option<String>,
 }
 
 impl DeviceSettings {
@@ -163,6 +175,14 @@ pub fn device_settings() -> Option<DeviceSettings> {
         token_expires_at_ms: table.get("token_expires_at_ms").and_then(Item::as_integer),
         user_email: text("user_email"),
         user_display_name: text("user_display_name"),
+        short_code: text("short_code").unwrap_or_default(),
+        role: text("role").unwrap_or_else(|| "guest_user".into()),
+        role_label: text("role_label").unwrap_or_else(|| "GuestUser".into()),
+        identity: text("identity").unwrap_or_default(),
+        remark: text("remark").unwrap_or_default(),
+        tenant_name: text("tenant_name").unwrap_or_default(),
+        authorized_tenants_json: text("authorized_tenants_json").unwrap_or_default(),
+        client_token_sealed: text("client_token_sealed"),
     })
 }
 
@@ -202,9 +222,76 @@ pub fn save_device_settings(d: &DeviceSettings) -> Result<()> {
         if let Some(v) = &d.user_display_name {
             t["user_display_name"] = toml_edit::value(v);
         }
+        if !d.short_code.is_empty() {
+            t["short_code"] = toml_edit::value(&d.short_code);
+        }
+        if !d.role.is_empty() {
+            t["role"] = toml_edit::value(&d.role);
+        }
+        if !d.role_label.is_empty() {
+            t["role_label"] = toml_edit::value(&d.role_label);
+        }
+        if !d.identity.is_empty() {
+            t["identity"] = toml_edit::value(&d.identity);
+        }
+        if !d.remark.is_empty() {
+            t["remark"] = toml_edit::value(&d.remark);
+        }
+        if !d.tenant_name.is_empty() {
+            t["tenant_name"] = toml_edit::value(&d.tenant_name);
+        }
+        if !d.authorized_tenants_json.is_empty() {
+            t["authorized_tenants_json"] = toml_edit::value(&d.authorized_tenants_json);
+        }
+        if let Some(v) = &d.client_token_sealed {
+            t["client_token_sealed"] = toml_edit::value(v);
+        }
         doc["device"] = Item::Table(t);
         Ok(())
     })
+}
+
+/// Windows 第三方系统写入的接入配置（`HKLM\SOFTWARE\Airhand\Provisioning`，回退 HKCU）：
+/// * `ControlUrl` / `ControlCa`（PEM 或文件路径）/ `TenantToken` / `Identity` / `Remark`
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistryProvisioning {
+    pub control_url: Option<String>,
+    pub control_ca: Option<String>,
+    pub tenant_token: Option<String>,
+    pub identity: Option<String>,
+    pub remark: Option<String>,
+}
+
+pub fn registry_provisioning() -> RegistryProvisioning {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        let mut out = RegistryProvisioning::default();
+        let paths = [
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Airhand\Provisioning"),
+            (HKEY_CURRENT_USER, r"SOFTWARE\Airhand\Provisioning"),
+        ];
+        for (root, path) in paths {
+            let Ok(key) = RegKey::predef(root).open_subkey(path) else { continue };
+            let get = |name: &str| -> Option<String> {
+                key.get_value::<String, _>(name)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            if out.control_url.is_none() { out.control_url = get("ControlUrl"); }
+            if out.control_ca.is_none() { out.control_ca = get("ControlCa"); }
+            if out.tenant_token.is_none() { out.tenant_token = get("TenantToken"); }
+            if out.identity.is_none() { out.identity = get("Identity"); }
+            if out.remark.is_none() { out.remark = get("Remark"); }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        RegistryProvisioning::default()
+    }
 }
 
 /// 配置文件同目录下的文件（`[device]` 里的相对路径，允许绝对路径）
@@ -230,8 +317,8 @@ pub fn open_device_secret(text: &str, kind: secret::Kind) -> Result<Vec<u8>> {
     secret::open_bytes(text, kind)
 }
 
-/// 为所有用户安装时，设备私钥/审计种子要同时被 SYSTEM 服务里的被控端和用户托盘解开：
-/// Windows 上用本机范围的 DPAPI，其余情况用当前账户。登录令牌始终按当前账户加密。
+/// 为所有用户安装时，设备私钥、审计种子、租户 token 和控制端会话令牌要同时被 SYSTEM 服务里的被控端和用户托盘解开：
+/// Windows 上用本机范围的 DPAPI，其余情况用当前账户。
 pub fn set_device_secret_machine_scope(on: bool) {
     #[cfg(windows)]
     DEVICE_MACHINE_SCOPE.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -2342,6 +2429,8 @@ pub(crate) mod secret {
         DeviceAudit,
         /// v11 控制面设备绑定的用户令牌（仅桌面端；Windows：用户的 DPAPI）
         DeviceToken,
+        /// 租户 token（用于角色提权；本地填写后 DPAPI 加密，注册表来的一份不落盘）
+        ClientToken,
     }
 
     #[cfg(windows)]
@@ -2354,6 +2443,7 @@ pub(crate) mod secret {
             Kind::DeviceKey => b"airhand device mtls key v1",
             Kind::DeviceAudit => b"airhand device audit seed v1",
             Kind::DeviceToken => b"airhand device user token v1",
+            Kind::ClientToken => b"airhand client tenant token v1",
         }
     }
 
@@ -2361,8 +2451,13 @@ pub(crate) mod secret {
     pub fn seal_bytes(data: &[u8], kind: Kind) -> Result<String> {
         #[cfg(windows)]
         {
+            // 为所有用户安装时，设备私钥、审计种子、租户 token 和短时控制端会话令牌都按本机范围加密：
+            // SYSTEM 服务里的被控端和登录用户的托盘都会读写/续期它们。
             let local_machine = super::device_secret_machine_scope()
-                && matches!(kind, Kind::DeviceKey | Kind::DeviceAudit);
+                && matches!(
+                    kind,
+                    Kind::DeviceKey | Kind::DeviceAudit | Kind::DeviceToken | Kind::ClientToken
+                );
             Ok(STANDARD.encode(dpapi(data, entropy(kind), true, local_machine)?))
         }
         #[cfg(not(windows))]
@@ -2545,6 +2640,7 @@ mod tests {
             token_expires_at_ms: Some(1_800_000_000_000),
             user_email: Some("u@example.com".into()),
             user_display_name: Some("User".into()),
+            ..Default::default()
         };
         save_device_settings(&settings).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

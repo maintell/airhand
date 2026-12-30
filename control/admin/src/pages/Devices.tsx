@@ -104,7 +104,7 @@ export function Devices({ me }: Props) {
       <div className="toolbar">
         <input
           className="input grow"
-          placeholder="搜索名称、主机名、系统"
+          placeholder="搜索 6 位 ID、名称、主机名、身份、备注、系统"
           value={qInput}
           onChange={(e) => setQInput(e.target.value)}
         />
@@ -161,9 +161,11 @@ export function Devices({ me }: Props) {
                       <input type="checkbox" checked={allChecked} onChange={toggleAll} aria-label="全选" />
                     </th>
                   )}
+                  <th>6 位 ID</th>
                   <th>设备</th>
                   <th>类型</th>
                   <th>状态</th>
+                  <th>身份 / 备注</th>
                   <th>分组</th>
                   <th>负责人</th>
                   <th>最后在线</th>
@@ -182,6 +184,7 @@ export function Devices({ me }: Props) {
                         <input type="checkbox" checked={selected.has(d.id)} onChange={() => toggle(d.id)} aria-label="选择设备" />
                       </td>
                     )}
+                    <td className="mono">{d.shortCode || <span className="muted">—</span>}</td>
                     <td>
                       <div className="main-cell">{d.displayName}</div>
                       <div className="sub-cell mono">
@@ -191,9 +194,16 @@ export function Devices({ me }: Props) {
                     </td>
                     <td>
                       <Badge tone="info">{statusText(d.deviceClass)}</Badge>
+                      {d.roleLabel && d.roleLabel !== 'GuestUser' && (
+                        <div className="sub-cell">{d.roleLabel}</div>
+                      )}
                     </td>
                     <td>
                       <Status value={d.status} />
+                    </td>
+                    <td>
+                      <div>{d.identity || <span className="muted">—</span>}</div>
+                      {d.remark && <div className="sub-cell">{d.remark}</div>}
                     </td>
                     <td>{d.groupName || groupMap.get(d.groupId ?? '') || <span className="muted">—</span>}</td>
                     <td>{userMap.get(d.ownerUserId ?? '') ?? (d.ownerUserId ? <span className="mono">{shortId(d.ownerUserId)}</span> : <span className="muted">—</span>)}</td>
@@ -522,6 +532,8 @@ function DeviceDrawer({
   )
 
   const [displayName, setDisplayName] = useState('')
+  const [identity, setIdentity] = useState('')
+  const [remark, setRemark] = useState('')
   const [groupId, setGroupId] = useState('')
   const [ownerUserId, setOwnerUserId] = useState('')
   const [tagsText, setTagsText] = useState('')
@@ -533,6 +545,8 @@ function DeviceDrawer({
   useEffect(() => {
     if (!device) return
     setDisplayName(device.displayName)
+    setIdentity(device.identity ?? '')
+    setRemark(device.remark ?? '')
     setGroupId(device.groupId ?? '')
     setOwnerUserId(device.ownerUserId ?? '')
     setTagsText((device.tags ?? []).join(', '))
@@ -551,6 +565,8 @@ function DeviceDrawer({
     try {
       await patch(`/api/v1/devices/${id}`, {
         displayName,
+        identity,
+        remark,
         groupId: groupId || null,
         ownerUserId: ownerUserId || null,
         tags: splitTags(tagsText),
@@ -650,6 +666,22 @@ function DeviceDrawer({
             <div className="section-title">信息</div>
             <dl className="facts">
               <div>
+                <dt>6 位 ID</dt>
+                <dd className="mono">{device.shortCode || '—'}</dd>
+              </div>
+              <div>
+                <dt>角色 / 租户</dt>
+                <dd>{device.roleLabel || 'GuestUser'}{device.tenantName ? ` · ${device.tenantName}` : ''}</dd>
+              </div>
+              <div>
+                <dt>身份</dt>
+                <dd>{device.identity || '—'}</dd>
+              </div>
+              <div>
+                <dt>备注</dt>
+                <dd>{device.remark || '—'}</dd>
+              </div>
+              <div>
                 <dt>主机名</dt>
                 <dd>{device.hostname || '—'}</dd>
               </div>
@@ -657,6 +689,29 @@ function DeviceDrawer({
                 <dt>系统</dt>
                 <dd>{[device.os, device.osVersion].filter(Boolean).join(' ') || '—'}</dd>
               </div>
+              {device.windowsBuild && (
+                <div>
+                  <dt>Windows 版本</dt>
+                  <dd>{device.windowsBuild}</dd>
+                </div>
+              )}
+              {(device.network ?? []).length > 0 && (
+                <div className="span-2">
+                  <dt>网卡地址</dt>
+                  <dd>
+                    {(device.network ?? []).map((n, i) => (
+                      <div key={i} className="mono">
+                        {n.name || '网卡'}:{' '}
+                        {(n.addresses ?? []).length > 0
+                          ? (n.addresses ?? [])
+                              .map((a) => `${a.address || '—'}${a.prefixLen != null ? `/${a.prefixLen}` : ''}${a.netmask ? ` (${a.netmask})` : ''}`)
+                              .join(', ')
+                          : `${n.ip || '—'}${n.prefix != null ? `/${n.prefix}` : ''}${n.mask ? ` (${n.mask})` : ''}`}
+                      </div>
+                    ))}
+                  </dd>
+                </div>
+              )}
               <div>
                 <dt>架构 / 客户端</dt>
                 <dd>
@@ -736,6 +791,12 @@ function DeviceDrawer({
               <div className="form-grid">
                 <Field label="名称" className="span-2">
                   <input className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+                </Field>
+                <Field label="身份">
+                  <input className="input" value={identity} onChange={(e) => setIdentity(e.target.value)} />
+                </Field>
+                <Field label="备注">
+                  <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} />
                 </Field>
                 <Field label="分组">
                   <select className="select" value={groupId} onChange={(e) => setGroupId(e.target.value)}>

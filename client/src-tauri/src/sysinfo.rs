@@ -67,6 +67,61 @@ fn os_name() -> String {
     }
 }
 
+/// Windows 构建号文本（非 Windows 为空字符串）。
+pub fn windows_build_text() -> String {
+    #[cfg(windows)]
+    {
+        let b = windows_build();
+        if b > 0 { b.to_string() } else { String::new() }
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
+
+/// 本机网卡地址信息（名称、IP、前缀长度、是否回环）；用于客户端自动接入上报。
+pub fn network_info() -> serde_json::Value {
+    let mut adapters: Vec<serde_json::Value> = Vec::new();
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return serde_json::json!([]);
+    };
+    for iface in interfaces {
+        // 跳过回环地址，保留真实网卡；同一网卡多个地址合并
+        if iface.addr.is_loopback() {
+            continue;
+        }
+        let ip = iface.addr.ip();
+        let family = if ip.is_ipv4() { "ipv4" } else { "ipv6" };
+        let (netmask, prefixlen) = match &iface.addr {
+            if_addrs::IfAddr::V4(v4) => (v4.netmask.to_string(), v4.prefixlen),
+            if_addrs::IfAddr::V6(v6) => (String::new(), v6.prefixlen),
+        };
+        let name = iface.name.clone();
+        let mut entry = adapters
+            .iter_mut()
+            .find(|a| a["name"].as_str() == Some(name.as_str()));
+        if entry.is_none() {
+            adapters.push(serde_json::json!({
+                "name": name,
+                "addresses": [],
+            }));
+            entry = adapters.last_mut();
+        }
+        if let Some(e) = entry {
+            if let Some(list) = e.get_mut("addresses").and_then(|v| v.as_array_mut()) {
+                list.push(serde_json::json!({
+                    "address": ip.to_string(),
+                    "family": family,
+                    "prefixLen": prefixlen,
+                    "netmask": netmask,
+                }));
+            }
+        }
+    }
+    serde_json::json!(adapters)
+}
+
 /// 发行版名称，例如 "Ubuntu 24.04.1 LTS"。
 #[cfg(target_os = "linux")]
 fn os_name() -> String {

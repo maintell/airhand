@@ -2805,3 +2805,280 @@ async fn agent_step_up_disabled_switch_and_permissions() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let _ = (uid, hdrs);
 }
+
+async fn auto_enroll(ctx: &Ctx, class: &str, name: &str, identity: &str, remark: &str) -> (String, String, String) {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
+    let spki = airhand_control::pki::csr_spki_der(&csr_pem).unwrap();
+    let audit_doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let audit_pkcs8 = audit_doc.as_ref().to_vec();
+    let audit_pub = Ed25519KeyPair::from_pkcs8(&audit_pkcs8).unwrap().public_key().as_ref().to_vec();
+    let base = json!({
+        "publicKeySpki": b64(&spki),
+        "auditPublicKey": b64(&audit_pub),
+        "deviceClass": class,
+        "hostname": name,
+        "os": "Windows 11",
+        "osVersion": "10.0.26100",
+        "arch": "x86_64",
+        "clientVersion": "0.5.8",
+        "displayName": name,
+        "autoApprove": true,
+        "identity": identity,
+        "remark": remark,
+    });
+    let (status, _, text, ch) = call(&ctx.app, "POST", "/api/v1/enrollments/challenge", &[], Some(base.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "challenge failed: {text}");
+    let challenge_id = ch["challengeId"].as_str().unwrap().to_string();
+    let nonce_b64 = ch["nonce"].as_str().unwrap().to_string();
+    let nonce = base64::engine::general_purpose::STANDARD.decode(&nonce_b64).unwrap();
+    let msg = format!("airhand-enroll-v1\n{challenge_id}\n{nonce_b64}");
+    let proof = key.sign(msg.as_bytes()).unwrap();
+    let mut submit = base;
+    submit["challengeId"] = json!(challenge_id);
+    submit["nonce"] = json!(nonce_b64);
+    submit["csrPem"] = json!(csr_pem);
+    submit["ownershipProof"] = json!(b64(&proof));
+    let (status, _, text, submitted) = call(&ctx.app, "POST", "/api/v1/enrollments", &[], Some(submit)).await;
+    assert_eq!(status, StatusCode::CREATED, "auto submit failed: {text}");
+    assert_eq!(submitted["status"], "approved", "{text}");
+    let short_code = submitted["shortCode"].as_str().expect("shortCode missing").to_string();
+    let enrollment_id = submitted["enrollmentId"].as_str().unwrap().to_string();
+    let poll_msg = format!("airhand-enroll-poll-v1\n{enrollment_id}");
+    let poll_sig = b64(&key.sign(poll_msg.as_bytes()).unwrap());
+    let (status, _, text, polled) = call(
+        &ctx.app,
+        "POST",
+        &format!("/api/v1/enrollments/{enrollment_id}/poll"),
+        &[],
+        Some(json!({"proof": poll_sig})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "poll failed: {text}");
+    assert_eq!(polled["status"], "approved");
+    assert_eq!(polled["shortCode"], short_code.as_str());
+    let cert_pem = polled["certificatePem"].as_str().unwrap().to_string();
+    let device_id = polled["deviceId"].as_str().unwrap().to_string();
+    let _ = nonce;
+    (device_id, cert_pem, short_code)
+}
+
+async fn create_token(ctx: &Ctx, name: &str, role: &str, identity: &str, remark: &str) -> (String, String) {
+    let (status, _, text, v) = call(
+        &ctx.app,
+        "POST",
+        "/api/v1/tokens",
+        &ctx.admin_headers(),
+        Some(json!({"name": name, "role": role, "identity": identity, "remark": remark})),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "create token failed: {text}");
+    (v["token"].as_str().unwrap().to_string(), v["item"]["id"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn client_auto_enroll_tokens_roles_tree_and_open_api() {
+    let ctx = setup().await;
+    // 自动接入（GuestUser）：分配全局唯一、无前置 0 的 6 位 ID
+    let (a_id, a_cert, a_code) = auto_enroll(&ctx, "host", "guest-a", "现场设备", "前台").await;
+    assert_eq!(a_code.len(), 6);
+    assert!(a_code.chars().all(|c| c.is_ascii_digit()));
+    let n: u32 = a_code.parse().unwrap();
+    assert!((100_000..=999_999).contains(&n));
+
+    let (status, _, text, me) = call_with_cert(&ctx.app, "GET", "/api/v1/client/me", &[], None, Some(&a_cert)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(me["role"], "guest_user");
+    assert_eq!(me["shortCode"], a_code.as_str());
+    assert_eq!(me["tokenBound"], false);
+
+    let (status, _, text, tree) = call_with_cert(&ctx.app, "GET", "/api/v1/client/tree", &[], None, Some(&a_cert)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(tree["tenants"].as_array().unwrap().len(), 0);
+    let (status, _, _, targets) = call_with_cert(&ctx.app, "GET", "/api/v1/client/targets", &[], None, Some(&a_cert)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(targets["items"].as_array().unwrap().len(), 0);
+    let (status, _, _, _) = call_with_cert(&ctx.app, "POST", "/api/v1/client/session-token", &[], Some(json!({})), Some(&a_cert)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 上报本机信息（Windows 版本 / 网卡 / 自启动状态）
+    let (status, _, text, reported) = call_with_cert(
+        &ctx.app,
+        "POST",
+        "/api/v1/client/report",
+        &[],
+        Some(json!({
+            "windowsBuild": "Windows 11 24H2 (26100)",
+            "network": [{"name": "以太网", "ip": "192.168.1.10", "prefix": 24}],
+            "posture": {"autostart": {"enabled": true, "serviceRunning": true}}
+        })),
+        Some(&a_cert),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(reported["windowsBuild"], "Windows 11 24H2 (26100)");
+    assert_eq!(reported["network"][0]["ip"], "192.168.1.10");
+    assert_eq!(reported["posture"]["autostart"]["serviceRunning"], true);
+    let _ = a_id;
+
+    // 同一租户 token 绑定多台机器：接受，分别列出，独立 6 位 ID
+    let (manager_token, manager_token_id) = create_token(&ctx, "运维经理", "tenant_manager", "运维部", "值班经理").await;
+    let (b_id, b_cert, b_code) = auto_enroll(&ctx, "host", "manager-b", "", "").await;
+    let (c_id, c_cert, c_code) = auto_enroll(&ctx, "host", "manager-c", "", "").await;
+    assert_ne!(b_code, c_code);
+    for cert in [&b_cert, &c_cert] {
+        let (status, _, text, bound) = call_with_cert(
+            &ctx.app, "POST", "/api/v1/client/token", &[], Some(json!({"token": manager_token})), Some(cert),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "bind failed: {text}");
+        assert_eq!(bound["role"], "tenant_manager");
+        assert_eq!(bound["identity"], "运维部");
+    }
+    let (status, _, text, tokens) = call(&ctx.app, "GET", "/api/v1/tokens", &[("cookie", &ctx.admin_cookie)], None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let item = tokens["items"].as_array().unwrap().iter().find(|t| t["id"] == manager_token_id.as_str()).unwrap();
+    assert_eq!(item["boundDeviceCount"], 2);
+    assert_eq!(item["devices"].as_array().unwrap().len(), 2);
+    let codes: Vec<&str> = item["devices"].as_array().unwrap().iter().map(|d| d["shortCode"].as_str().unwrap()).collect();
+    assert!(codes.contains(&b_code.as_str()) && codes.contains(&c_code.as_str()));
+
+    // TenantManager：看到当前租户下所有客户端（自己除外），可按 6 位 ID 搜索
+    let (status, _, text, tree_b) = call_with_cert(&ctx.app, "GET", "/api/v1/client/tree", &[], None, Some(&b_cert)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(tree_b["role"], "tenant_manager");
+    let devices: Vec<Value> = tree_b["tenants"].as_array().unwrap().iter()
+        .flat_map(|g| g["devices"].as_array().cloned().unwrap_or_default()).collect();
+    assert!(devices.iter().any(|d| d["deviceId"] == c_id.as_str()));
+    assert!(!devices.iter().any(|d| d["deviceId"] == c_id.as_str() && d["shortCode"].as_str().unwrap().is_empty()));
+    let (status, _, _, tree_q) = call_with_cert(
+        &ctx.app, "GET", &format!("/api/v1/client/tree?q={c_code}"), &[], None, Some(&b_cert),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let found: Vec<Value> = tree_q["tenants"].as_array().unwrap().iter()
+        .flat_map(|g| g["devices"].as_array().cloned().unwrap_or_default()).collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["shortCode"], c_code.as_str());
+    let (status, _, _, targets_b) = call_with_cert(&ctx.app, "GET", "/api/v1/client/targets", &[], None, Some(&b_cert)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(targets_b["items"].as_array().unwrap().iter().any(|d| d["deviceId"] == c_id.as_str()));
+
+    // 数据面授权：跨租户角色绑定放行，GrantTicket 的租户写目标主机证书租户（未分配租户）
+    let guest_tenant_id = "00000000-0000-7000-8000-000000000001";
+    let (status, _, text, allow) = call(
+        &ctx.internal,
+        "POST",
+        "/internal/v1/authorize/session",
+        &[],
+        Some(json!({
+            "tenantId": guest_tenant_id,
+            "sessionId": 9001u64,
+            "controllerDeviceId": b_id,
+            "controllerUserId": ctx.admin_id,
+            "targetDeviceId": c_id,
+            "requestedScopes": ["screen.view", "input.control"],
+            "sourceIp": "10.0.0.5"
+        })),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(allow["decision"], "allow", "{text}");
+    let ticket_bytes = base64::engine::general_purpose::STANDARD
+        .decode(allow["grantTicket"].as_str().unwrap())
+        .unwrap();
+    let ticket: GrantTicket = minicbor::decode(&ticket_bytes).unwrap();
+    let claims = ctx.state.pki.verify_grant(&ticket).unwrap();
+    assert_eq!(claims.tenant_id, airhand_control::ids::parse_uuid(guest_tenant_id).unwrap());
+    assert_eq!(claims.target_device_id, airhand_control::ids::parse_uuid(&c_id).unwrap());
+
+    // TenantUser：仅受控、无列表，显示 token 上的身份/备注
+    let (tenant_user_token, _) = create_token(&ctx, "门店终端", "tenant_user", "收银台", "仅受控").await;
+    let (status, _, text, bound_a) = call_with_cert(
+        &ctx.app, "POST", "/api/v1/client/token", &[], Some(json!({"token": tenant_user_token})), Some(&a_cert),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(bound_a["role"], "tenant_user");
+    assert_eq!(bound_a["identity"], "收银台");
+    assert_eq!(bound_a["remark"], "仅受控");
+    let (_, _, _, tree_a) = call_with_cert(&ctx.app, "GET", "/api/v1/client/tree", &[], None, Some(&a_cert)).await;
+    assert_eq!(tree_a["tenants"].as_array().unwrap().len(), 0);
+
+    // ServiceUser：所有租户客户端（含 TenantManager/Guest/TenantUser），不能列出 ServiceUser 自身；SystemAdmin 全部
+    let (service_token, _) = create_token(&ctx, "平台运维", "service_user", "平台", "").await;
+    let (admin_token, _) = create_token(&ctx, "系统管理", "system_admin", "系统管理员", "").await;
+    let (d_id, d_cert, _) = auto_enroll(&ctx, "host", "service-d", "", "").await;
+    let (status, _, text, _) = call_with_cert(
+        &ctx.app, "POST", "/api/v1/client/token", &[], Some(json!({"token": service_token})), Some(&d_cert),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, _, _, tree_d) = call_with_cert(&ctx.app, "GET", "/api/v1/client/tree", &[], None, Some(&d_cert)).await;
+    let seen: Vec<String> = tree_d["tenants"].as_array().unwrap().iter()
+        .flat_map(|g| g["devices"].as_array().cloned().unwrap_or_default())
+        .filter_map(|d| d["deviceId"].as_str().map(str::to_string)).collect();
+    assert!(seen.contains(&c_id));
+    assert!(!seen.contains(&d_id), "ServiceUser must not list ServiceUser clients");
+
+    let (e_id, e_cert, _) = auto_enroll(&ctx, "host", "sysadmin-e", "", "").await;
+    let (status, _, text, _) = call_with_cert(
+        &ctx.app, "POST", "/api/v1/client/token", &[], Some(json!({"token": admin_token})), Some(&e_cert),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, _, _, tree_e) = call_with_cert(&ctx.app, "GET", "/api/v1/client/tree", &[], None, Some(&e_cert)).await;
+    let seen_admin: Vec<String> = tree_e["tenants"].as_array().unwrap().iter()
+        .flat_map(|g| g["devices"].as_array().cloned().unwrap_or_default())
+        .filter_map(|d| d["deviceId"].as_str().map(str::to_string)).collect();
+    assert!(seen_admin.contains(&d_id), "SystemAdmin sees ServiceUser clients");
+    let _ = (e_id, c_cert);
+
+    // 第三方 Open API：HTTP Header token
+    let headers = [("x-airhand-token", service_token.as_str())];
+    let (status, _, text, open_me) = call(&ctx.app, "GET", "/api/v1/open/me", &headers, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(open_me["role"], "service_user");
+    assert_eq!(open_me["boundDeviceCount"], 1);
+    let (status, _, text, open_tree) = call(&ctx.app, "GET", "/api/v1/open/tree", &headers, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(open_tree["tenants"].as_array().unwrap().len() >= 1);
+    let (status, _, text, open_devs) = call(&ctx.app, "GET", &format!("/api/v1/open/devices?q={c_code}"), &headers, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let open_items = open_devs["items"].as_array().unwrap();
+    assert_eq!(open_items.len(), 1);
+    assert_eq!(open_items[0]["shortCode"], c_code.as_str());
+    let (_f_id, _f_cert, f_code) = auto_enroll(&ctx, "host", "guest-f", "", "").await;
+    let (status, _, text, patched) = call(
+        &ctx.app, "PATCH", &format!("/api/v1/open/devices/{f_code}"), &[("x-airhand-token", service_token.as_str())],
+        Some(json!({"identity": "新身份", "remark": "第三方更新"})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(patched["identity"], "新身份");
+    assert_eq!(patched["remark"], "第三方更新");
+    let (status, _, _, _) = call(&ctx.app, "GET", "/api/v1/open/devices", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // AI Agent：ServiceUser / SystemAdmin token 可用，TenantManager 不可用
+    let (status, _, text, cfg) = call(&ctx.app, "GET", "/api/v1/agent/config", &[("authorization", format!("Bearer {service_token}").as_str())], None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(cfg["enabled"].is_boolean());
+    let (status, _, _, _) = call(&ctx.app, "GET", "/api/v1/agent/config", &[("authorization", format!("Bearer {admin_token}").as_str())], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _, _) = call(&ctx.app, "GET", "/api/v1/agent/conversations", &[("x-airhand-token", manager_token.as_str())], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 吊销 token：绑定设备立即回落 GuestUser，不再看到列表
+    let (status, _, text, _) = call(
+        &ctx.app, "POST", &format!("/api/v1/tokens/{manager_token_id}/revoke"), &ctx.admin_headers(), Some(json!({})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, _, _, me_b) = call_with_cert(&ctx.app, "GET", "/api/v1/client/me", &[], None, Some(&b_cert)).await;
+    assert_eq!(me_b["role"], "guest_user");
+    assert_eq!(me_b["tokenBound"], false);
+    let (_, _, _, tree_b2) = call_with_cert(&ctx.app, "GET", "/api/v1/client/tree", &[], None, Some(&b_cert)).await;
+    assert_eq!(tree_b2["tenants"].as_array().unwrap().len(), 0);
+
+    // 吊销设备：回收 6 位 ID（清空）
+    let (status, _, text, _) = call(
+        &ctx.app, "POST", &format!("/api/v1/devices/{c_id}/revoke"), &ctx.admin_headers(), Some(json!({"reason": "test"})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _, text, revoked) = call(
+        &ctx.app, "GET", &format!("/api/v1/devices/{c_id}"), &[("cookie", &ctx.admin_cookie)], None,
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(revoked["shortCode"].is_null() || revoked["shortCode"] == "");
+}

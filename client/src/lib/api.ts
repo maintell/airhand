@@ -908,7 +908,7 @@ export interface McpApi {
   resetToken(): Promise<McpStatus>;
 }
 
-/** v11 控制面设备身份与登录状态（与 Rust 的 device::DeviceStatus 对应） */
+/** v11 控制面设备身份与角色状态（与 Rust 的 device::DeviceStatus / Web 客户端状态对应） */
 export interface DeviceStatus {
   protocolVersion: number;
   enrolled: boolean;
@@ -926,6 +926,114 @@ export interface DeviceStatus {
   userEmail: string | null;
   userDisplayName: string | null;
   tokenExpiresAtMs: number | null;
+  /** 服务端分配的唯一 6 位数字 ID（无前置 0） */
+  shortCode?: string | null;
+  role?: string;
+  roleLabel?: string;
+  identity?: string;
+  remark?: string;
+  tenantName?: string | null;
+  authorizedTenants?: { id: string; name: string }[];
+  tokenPresent?: boolean;
+  tokenSource?: "registry" | "local" | "env" | "none" | null;
+  tokenManaged?: boolean;
+  windowsBuild?: string | null;
+  network?: DeviceNetwork[];
+  posture?: { autostart?: unknown } | null;
+}
+
+export interface DeviceNetwork {
+  name?: string;
+  ip?: string;
+  prefix?: number;
+  mask?: string;
+  mac?: string | null;
+}
+
+/** 控制面客户端树中的一台设备（/api/v1/client/tree） */
+export interface DeviceTreeDevice {
+  deviceId: string;
+  shortCode: string;
+  tenantId: string;
+  tenantName: string;
+  displayName: string;
+  hostname: string;
+  deviceClass: string;
+  os: string;
+  osVersion: string;
+  windowsBuild: string;
+  arch: string;
+  clientVersion: string;
+  identity: string;
+  remark: string;
+  online: boolean;
+  lastSeenAt: number | null;
+  lastIp: string | null;
+  role: string;
+  roleLabel: string;
+  controllable: boolean;
+  network?: DeviceNetwork[];
+  posture?: unknown;
+}
+
+export interface DeviceTenantGroup {
+  tenantId: string;
+  tenantName: string;
+  devices: DeviceTreeDevice[];
+}
+
+export interface DeviceTree {
+  role: string;
+  roleLabel: string;
+  identity?: string;
+  remark?: string;
+  tenants: DeviceTenantGroup[];
+}
+
+export interface AgentConfig {
+  enabled: boolean;
+  configured: boolean;
+  provider?: string;
+  baseUrl?: string;
+  model?: string;
+  apiKeySet?: boolean;
+  maxOutputTokens?: number;
+  timeoutSeconds?: number;
+  maxSteps?: number;
+}
+
+export interface AgentConversation {
+  id: string;
+  title: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AgentToolCall {
+  function?: { name?: string; arguments?: string };
+}
+
+export interface AgentMessage {
+  id: string;
+  role: string;
+  content?: { content?: string; name?: string; tool_calls?: AgentToolCall[] } | string | null;
+  createdAt?: string;
+}
+
+export interface AgentAction {
+  id: string;
+  tool: string;
+  args?: unknown;
+  status: string;
+  result?: unknown;
+  createdAt?: string;
+  decidedAt?: string | null;
+}
+
+export interface AgentConversationDetail {
+  conversation: AgentConversation;
+  messages: AgentMessage[];
+  actions: AgentAction[];
 }
 
 export interface DeviceApi {
@@ -936,6 +1044,23 @@ export interface DeviceApi {
   logout(): Promise<DeviceStatus>;
   refresh(): Promise<DeviceStatus>;
   onChanged(cb: (status: DeviceStatus) => void): () => void;
+  /** 绑定（或替换）租户 token，返回最新角色状态 */
+  setToken(token: string): Promise<DeviceStatus>;
+  /** 清除本地 token 绑定，回落到 GuestUser */
+  clearToken(): Promise<DeviceStatus>;
+  /** 按角色返回两级树（租户 → 客户端）；query 支持 6 位 ID / 名称 / 身份 / 备注 */
+  tree(query?: string): Promise<DeviceTree>;
+  /** 重新上报本机信息 */
+  report?(): Promise<DeviceStatus>;
+  /** AI Agent（仅 ServiceUser / SystemAdmin 可用） */
+  agentConfig?(): Promise<AgentConfig>;
+  agentConversations?(): Promise<{ items: AgentConversation[] }>;
+  agentCreateConversation?(title?: string): Promise<AgentConversation>;
+  agentConversation?(id: string): Promise<AgentConversationDetail>;
+  agentDeleteConversation?(id: string): Promise<void>;
+  agentSend?(id: string, content: string, onEvent: (ev: { type?: string; text?: string; message?: string }) => void): Promise<void>;
+  agentAction?(id: string, kind: "confirm" | "cancel"): Promise<void>;
+  agentCancel?(): void;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */

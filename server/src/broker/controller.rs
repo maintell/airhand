@@ -242,7 +242,6 @@ impl Broker {
             ConnectError::Internal
         })?;
         if claims.session_id != session_id
-            || claims.tenant_id != ctrl.tenant_id
             || claims.controller_device_id != ctrl.device_id
             || claims.controller_user_id != ctrl.user_id
             || claims.target_device_id != target
@@ -252,16 +251,22 @@ impl Broker {
         }
         let host = self.hosts.lock().get(&claims.target_device_id).map(|h| {
             (
+                h.tenant_id,
                 h.conn_id,
                 h.conn.clone(),
                 h.tx.clone(),
                 h.sessions.clone(),
             )
         });
-        let Some((host_conn_id, host_conn, host_tx, host_sessions)) = host else {
+        let Some((host_tenant, host_conn_id, host_conn, host_tx, host_sessions)) = host else {
             self.add_waiter(&claims.target_device_id, &ctrl.tx, ctrl.conn_id);
             return Err(ConnectError::Offline);
         };
+        // 租户提权角色可以跨租户控制：GrantTicket 的租户必须等于目标主机证书租户。
+        if host_tenant != claims.tenant_id {
+            warn!(session_id, "GrantTicket tenant does not match the target host");
+            return Err(ConnectError::Forbidden);
+        }
         let (slot, before) = SlotGuard::take(&host_sessions);
         if before >= self.cfg.max_sessions_per_host {
             return Err(ConnectError::Busy);

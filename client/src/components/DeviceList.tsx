@@ -2,11 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "r
 import {
   forgetDevice, openSession, openTerminal, renameDevice, resetDraft, restoreDevice, setAutoHostMute, setAutoPrivacy,
 } from "../lib/actions";
-import { api, type DevicePresence, type SavedDevice } from "../lib/api";
+import { api, type DevicePresence, type DeviceTree, type DeviceTreeDevice, type SavedDevice } from "../lib/api";
 import { bestCodec } from "../lib/codec";
 import { devicePlatform, deviceTitle, fmtCode, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
-import { sessionStateText } from "../lib/messages";
+import { errorText, sessionStateText } from "../lib/messages";
 import { matchPreset, presetName, presetSettings } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
 import { isDesktop, selectedRelay, store, useSession, useStore, type Draft } from "../lib/store";
@@ -54,19 +54,82 @@ export function DeviceList() {
     .filter((s) => s.server === relay.server && s.mode === "desktop").map((s) => [s.code, s]));
   const shown = devices.filter((d) => matchDevice(d, query));
 
+  // v11：带租户 token 的角色按控制面两级树（租户 → 客户端）显示；GuestUser/TenantUser 不列其他客户端
+  const role = deviceStatus?.role ?? "guest_user";
+  const roleLabel = deviceStatus?.roleLabel ?? "GuestUser";
+  const controllerRole = ["tenant_manager", "agent_user", "service_user", "system_admin"].includes(role);
+  const treeMode = v11 && !!api.device?.tree && controllerRole;
+  const restricted = v11 && !controllerRole;
+  const [tree, setTree] = useState<DeviceTree | null>(null);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [treeError, setTreeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!treeMode) {
+      setTree(null);
+      return;
+    }
+    const fn = api.device?.tree;
+    if (!fn) return;
+    let live = true;
+    setTreeLoading(true);
+    const raw = query.trim();
+    const digits = raw.replace(/\s+/g, "");
+    const serverQuery = /^\d+$/.test(digits) ? digits : raw;
+    const timer = window.setTimeout(() => {
+      void fn(serverQuery || undefined).then(
+        (next) => {
+          if (!live) return;
+          setTree(next);
+          setTreeError(null);
+          setTreeLoading(false);
+        },
+        (e) => {
+          if (!live) return;
+          setTreeError(errorText(e));
+          setTreeLoading(false);
+        },
+      );
+    }, query.trim() ? 200 : 0);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [treeMode, query, deviceStatus?.role, deviceStatus?.tokenPresent]);
+
   useEffect(() => {
     if (!removed) return;
     const timer = window.setTimeout(() => setRemoved(null), 6000);
     return () => clearTimeout(timer);
   }, [removed]);
 
+  const groups = (tree?.tenants ?? []).map((g) => ({
+    ...g,
+    devices: g.devices.filter((d) => !query.trim() || matchTreeDevice(d, query)),
+  }));
+  const treeCount = (tree?.tenants ?? []).reduce((n, g) => n + g.devices.length, 0);
+  const totalCount = treeMode ? treeCount : devices.length;
+
   return (
     <section className="card devices" aria-labelledby="devices-title">
       <header className="card-head">
         <h2 id="devices-title" className="card-title">
           <IconLayers size={22} />{t(web ? "devices.recent" : "devices.title")}
-          {devices.length > 0 && <span className="count">{devices.length}</span>}
+          {totalCount > 0 && <span className="count">{totalCount}</span>}
         </h2>
+        {v11 && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            {deviceStatus?.shortCode && (
+              <span className="badge mono" title={t("device.shortCode")}>{deviceStatus.shortCode}</span>
+            )}
+            {deviceStatus && <span className="badge">{roleLabel}</span>}
+            {(role === "service_user" || role === "system_admin") && (
+              <button type="button" className="ghost-btn small" onClick={() => store.setView("assistant")}>
+                {t("assistant.title")}
+              </button>
+            )}
+          </div>
+        )}
         {!v11 && (
           <button className="icon-btn" title={t("grid.add")} aria-label={t("grid.add")} disabled={busy}
             onClick={() => {
@@ -75,11 +138,12 @@ export function DeviceList() {
             }}><IconPlus size={24} /></button>
         )}
       </header>
-      {(devices.length > 0 || query) && (
+      {(treeMode || devices.length > 0 || query) && (
         <search className="device-search">
           <IconSearch size={19} />
           <input type="search" name="devices" ref={search} value={query} autoComplete="off" spellCheck={false}
-            placeholder={t("devices.search")} aria-label={t("devices.search")}
+            placeholder={t(treeMode ? "devices.searchId" : "devices.search")}
+            aria-label={t(treeMode ? "devices.searchId" : "devices.search")}
             onChange={(e) => setQuery(e.currentTarget.value)}
             onKeyDown={(e) => {
               if (e.key === "Escape" && !e.nativeEvent.isComposing) setQuery("");
@@ -95,7 +159,69 @@ export function DeviceList() {
           }}>{t("devices.undo")}</button>
         </div>
       )}
-      {shown.length > 0 ? (
+      {restricted ? (
+        <div className="devices-empty">
+          <img src={devicesIllustration} width="252" height="158" alt="" />
+          <div>
+            <h3>{role === "tenant_user" ? t("devices.tenantUserTitle") : t("devices.guestTitle")}</h3>
+            <p>{t(role === "tenant_user" ? "devices.tenantUserBody" : "devices.guestBody")}</p>
+            {role === "tenant_user" && (deviceStatus?.identity || deviceStatus?.remark) && (
+              <p>{[deviceStatus?.identity, deviceStatus?.remark].filter(Boolean).join(" · ")}</p>
+            )}
+            <button type="button" className="ghost-btn small" onClick={() => store.openSettings("device")}>
+              {t("device.openSettings")}
+            </button>
+          </div>
+        </div>
+      ) : treeMode ? (
+        treeError ? (
+          <p className="field-error" role="alert">{treeError}</p>
+        ) : !tree && treeLoading ? (
+          <div className="loading"><span className="spinner tiny" /></div>
+        ) : groups.some((g) => g.devices.length > 0) ? (
+          <div className="device-tenants">
+            {groups.filter((g) => g.devices.length > 0 || !query.trim()).map((g) => (
+              <section key={g.tenantId} className="device-tenant" aria-label={g.tenantName}>
+                <h3 className="device-tenant-title">
+                  {g.tenantName || "未分配"} <span className="count">{g.devices.length}</span>
+                </h3>
+                {g.devices.length === 0 ? (
+                  <p className="field-hint">—</p>
+                ) : (
+                  <ul className="device-grid" role="list">
+                    {g.devices.map((d) => {
+                      const savedDevice = treeToSaved(d);
+                      return (
+                        <DeviceItem key={`${d.tenantId}/${d.deviceId}`} device={savedDevice} info={d}
+                          online={d.online} session={desktops.get(d.deviceId)} disabled={disabled}
+                          controllable={d.controllable} videoReady={!!codec} v11={v11}
+                          onOpen={(mode) => {
+                            if (mode === "terminal") void openTerminal(d.deviceId);
+                            else if (codec) void openSession(d.deviceId, savedDevice.quality ?? presetSettings(preset, codec), { mode });
+                          }}
+                          onForget={() => {}} />
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            ))}
+          </div>
+        ) : query ? (
+          <div className="devices-empty">
+            <p>{t("devices.noMatch")}</p>
+            <button className="text-btn" onClick={() => {
+              setQuery("");
+              search.current?.focus();
+            }}>{t("devices.clearSearch")}</button>
+          </div>
+        ) : (
+          <div className="devices-empty">
+            <img src={devicesIllustration} width="252" height="158" alt="" />
+            <div><h3>{roleLabel}</h3><p>{t("devices.none")}</p></div>
+          </div>
+        )
+      ) : shown.length > 0 ? (
         <ul className="device-grid" role="list">
           {shown.map((d) => (
             <DeviceItem key={`${d.server}/${d.code}`} device={d} online={presence.get(d.code)}
@@ -133,16 +259,42 @@ export function DeviceList() {
         </div>
       )}
       {saveFailed && <p className="field-error" role="alert">{t("devices.saveFailed")}</p>}
-      {!saved && <p className="card-foot"><IconHistory size={16} />{t("devices.hintWeb")}</p>}
+      {!v11 && !saved && <p className="card-foot"><IconHistory size={16} />{t("devices.hintWeb")}</p>}
     </section>
   );
 }
 
-function DeviceItem({ device, online, session, disabled, videoReady, v11, onOpen, onForget }: {
+function treeToSaved(d: DeviceTreeDevice): SavedDevice {
+  return {
+    server: "v11",
+    code: d.deviceId,
+    alias: null,
+    name: d.displayName || d.hostname || d.shortCode || d.deviceId,
+    os: d.os || "",
+    resume: null,
+    lastUsed: 0,
+    quality: null,
+    hostKey: null,
+  };
+}
+
+function matchTreeDevice(d: DeviceTreeDevice, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const digits = q.replace(/\s/g, "");
+  const hay = [d.shortCode, d.displayName, d.hostname, d.identity, d.remark, d.tenantName, d.os, d.deviceId]
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(q) || (/^\d+$/.test(digits) && d.shortCode.includes(digits));
+}
+
+function DeviceItem({ device, info, online, session, disabled, controllable = true, videoReady, v11, onOpen, onForget }: {
   device: SavedDevice;
+  info?: DeviceTreeDevice;
   online?: boolean;
   session?: RemoteSession;
   disabled: boolean;
+  controllable?: boolean;
   videoReady: boolean;
   v11: boolean;
   onOpen: (mode: Draft["mode"]) => void;
@@ -178,8 +330,9 @@ function DeviceItem({ device, online, session, disabled, videoReady, v11, onOpen
   const subtitle = [status, quality].filter(Boolean).join(" · ");
   const presenceLabel = !session && online !== undefined ? t(online ? "devices.online" : "devices.offline") : undefined;
   const detail = [
-    t("connect.desktop"), title, presenceLabel, device.name !== title && device.name, device.os,
-    !v11 && code !== title && code, subtitle,
+    t("connect.desktop"), title, info?.shortCode && `#${info.shortCode}`, presenceLabel,
+    device.name !== title && device.name, info?.identity, info?.remark, info?.tenantName,
+    device.os, !v11 && code !== title && code, subtitle,
   ].filter(Boolean).join(" · ");
   const meta = (
     <span className="device-sub">
@@ -198,7 +351,9 @@ function DeviceItem({ device, online, session, disabled, videoReady, v11, onOpen
           <IconVolumeOff size={14} /><span className="visually-hidden">{t("devices.autoHostMute")}</span>
         </span>
       )}
+      {info?.shortCode && <span className="mono">#{info.shortCode}</span>}
       {!v11 && <span>{code}</span>}
+      {v11 && info?.identity && <span className="ellipsis">· {info.identity}</span>}
       {subtitle && <span className="ellipsis">· {subtitle}</span>}
     </span>
   );
@@ -253,21 +408,23 @@ function DeviceItem({ device, online, session, disabled, videoReady, v11, onOpen
         <div className="device-main">{summary}</div>
       ) : (
         <button type="button" className="device-main device-open" title={detail}
-          disabled={(disabled || !videoReady) && (!session || session.state === "closed")} onClick={open("desktop")}>
+          disabled={!controllable || ((disabled || !videoReady) && (!session || session.state === "closed"))} onClick={open("desktop")}>
           {summary}
         </button>
       )}
-      {isComputer && (
+      {isComputer && controllable && (
         <button type="button" className="icon-btn" disabled={disabled} title={t("devices.terminal")}
           aria-label={`${t("connect.openTerminal")} · ${title}`} onClick={open("terminal")}>
           <IconTerminal size={17} />
         </button>
       )}
-      <button type="button" ref={more} className="icon-btn more" aria-label={moreLabel} title={moreLabel}
-        aria-expanded={expanded} onClick={(e) => {
-          e.currentTarget.focus({ preventScroll: true });
-          setExpanded(!expanded);
-        }}><IconMore size={21} /></button>
+      {controllable && (
+        <button type="button" ref={more} className="icon-btn more" aria-label={moreLabel} title={moreLabel}
+          aria-expanded={expanded} onClick={(e) => {
+            e.currentTarget.focus({ preventScroll: true });
+            setExpanded(!expanded);
+          }}><IconMore size={21} /></button>
+      )}
       {expanded && (
         <div className="device-actions" ref={actions}>
           <div className="device-modes" role="group" aria-label={t("connect.mode")}>

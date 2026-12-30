@@ -258,6 +258,15 @@ pub struct DeviceStatus {
     pub user_email: Option<String>,
     pub user_display_name: Option<String>,
     pub token_expires_at_ms: Option<i64>,
+    pub short_code: Option<String>,
+    pub role: String,
+    pub role_label: String,
+    pub identity: String,
+    pub remark: String,
+    pub tenant_name: Option<String>,
+    pub authorized_tenants: Vec<Value>,
+    pub token_present: bool,
+    pub token_source: Option<String>,
 }
 
 pub fn status() -> DeviceStatus {
@@ -271,6 +280,24 @@ pub fn status() -> DeviceStatus {
             || d.as_ref()
                 .is_some_and(|d| d.user_email.as_deref().is_some_and(|e| !e.is_empty())));
     let text = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+    let (client_token, token_source) = d
+        .as_ref()
+        .map(effective_token)
+        .unwrap_or((None, "none"));
+    let role = d
+        .as_ref()
+        .map(|d| d.role.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "guest_user".into());
+    let role_label = d
+        .as_ref()
+        .map(|d| d.role_label.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "GuestUser".into());
+    let authorized_tenants = d
+        .as_ref()
+        .map(|d| parse_authorized_tenants(&d.authorized_tenants_json))
+        .unwrap_or_default();
     DeviceStatus {
         protocol_version: PROTOCOL_VERSION,
         enrolled: d.as_ref().is_some_and(DeviceSettings::enrolled),
@@ -296,6 +323,15 @@ pub fn status() -> DeviceStatus {
             .filter(|s| !s.is_empty())
             .or_else(|| d.as_ref().and_then(|d| d.user_display_name.clone())),
         token_expires_at_ms: d.as_ref().and_then(|d| d.token_expires_at_ms),
+        short_code: d.as_ref().map(|d| d.short_code.clone()).filter(|s| !s.is_empty()),
+        role,
+        role_label,
+        identity: d.as_ref().map(|d| d.identity.clone()).unwrap_or_default(),
+        remark: d.as_ref().map(|d| d.remark.clone()).unwrap_or_default(),
+        tenant_name: d.as_ref().map(|d| d.tenant_name.clone()).filter(|s| !s.is_empty()),
+        authorized_tenants,
+        token_present: client_token.is_some(),
+        token_source: (token_source != "none").then(|| token_source.to_string()),
     }
 }
 
@@ -313,7 +349,503 @@ fn notify_changed(app: &AppHandle) {
     });
 }
 
+
+fn parse_authorized_tenants(raw: &str) -> Vec<Value> {
+    serde_json::from_str::<Vec<Value>>(raw).unwrap_or_default()
+}
+
+fn effective_token(d: &DeviceSettings) -> (Option<String>, &'static str) {
+    let reg = config::registry_provisioning();
+    if let Some(t) = reg.tenant_token.filter(|s| !s.trim().is_empty()) {
+        return (Some(t), "registry");
+    }
+    if let Some(sealed) = d.client_token_sealed.as_deref()
+        && let Ok(raw) = config::open_device_secret(sealed, config::secret::Kind::ClientToken)
+        && let Ok(s) = String::from_utf8(raw)
+    {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return (Some(s), "local");
+        }
+    }
+    (None, "none")
+}
+
+/// 把控制面 `client/me` / `client/report` / `client/token` 返回的状态写进本地 DeviceSettings。
+fn apply_client_status(d: &mut DeviceSettings, v: &Value) {
+    let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    if let Some(s) = text("shortCode") {
+        d.short_code = s;
+    }
+    if let Some(s) = text("role") {
+        d.role = s;
+    }
+    if let Some(s) = text("roleLabel") {
+        d.role_label = s;
+    }
+    if let Some(s) = text("identity") {
+        d.identity = s;
+    }
+    if let Some(s) = text("remark") {
+        d.remark = s;
+    }
+    if let Some(s) = text("tenantName") {
+        d.tenant_name = s;
+    }
+    if let Some(list) = v.get("authorizedTenants").and_then(Value::as_array) {
+        d.authorized_tenants_json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
+    }
+    if let Some(s) = text("displayName").filter(|s| !s.trim().is_empty())
+        && d.name.trim().is_empty()
+    {
+        d.name = s;
+    }
+    d.user_display_name = if d.identity.trim().is_empty() { None } else { Some(d.identity.clone()) };
+}
+
+fn role_is_controller(role: &str) -> bool {
+    matches!(role, "tenant_manager" | "agent_user" | "service_user" | "system_admin")
+}
+
+fn clear_auth_session() {
+    *SESSION.lock().unwrap() = SessionMeta::default();
+    TOKEN.send_replace(None);
+    PASSWORD.lock().unwrap().take();
+}
+
+fn refresh_session_token(d: &mut DeviceSettings) -> Result<()> {
+    if !role_is_controller(&d.role) {
+        d.access_token_sealed = None;
+        d.token_expires_at_ms = None;
+        clear_auth_session();
+        return Ok(());
+    }
+    let http = device_http(d, true)?;
+    let (st, res) = http.request("POST", "/api/v1/client/session-token", None, Some(&json!({})))?;
+    if st == 200 {
+        let token = res["accessToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("session-token response missing accessToken")?
+            .to_string();
+        let expires_in = res["expiresIn"].as_i64().unwrap_or(3600).clamp(60, 3600);
+        let expires_at = now_ms() + expires_in * 1000;
+        let sealed = config::seal_device_secret(token.as_bytes(), config::secret::Kind::DeviceToken)?;
+        d.access_token_sealed = Some(sealed);
+        d.token_expires_at_ms = Some(expires_at);
+        {
+            let mut meta = SESSION.lock().unwrap();
+            *meta = SessionMeta {
+                email: d.user_email.clone().unwrap_or_default(),
+                display_name: d.identity.clone(),
+                expires_at_ms: expires_at,
+            };
+        }
+        TOKEN.send_replace(Some(token));
+        return Ok(());
+    }
+    if st == 401 || st == 403 {
+        d.access_token_sealed = None;
+        d.token_expires_at_ms = None;
+        clear_auth_session();
+        return Ok(());
+    }
+    bail!("{}", api_error(st, &res));
+}
+
+fn verify_token_locked(persist: bool) -> Result<DeviceStatus> {
+    let mut d = config::device_settings()
+        .filter(DeviceSettings::enrolled)
+        .ok_or_else(|| anyhow!("device is not enrolled"))?;
+    let (token, source) = effective_token(&d);
+    let http = device_http(&d, true)?;
+    let (st, res) = if let Some(t) = token.as_deref() {
+        http.request("POST", "/api/v1/client/token", None, Some(&json!({ "token": t })))?
+    } else {
+        http.request("DELETE", "/api/v1/client/token", None, None)?
+    };
+    if st != 200 {
+        bail!("{}", api_error(st, &res));
+    }
+    apply_client_status(&mut d, &res);
+    if persist && source == "local" {
+        // 本地输入/注册表变化时由调用方写入；这里保留现有加密 token
+    }
+    if source == "registry" {
+        d.client_token_sealed = None;
+    }
+    d.access_token_sealed = None;
+    d.token_expires_at_ms = None;
+    clear_auth_session();
+    refresh_session_token(&mut d)?;
+    {
+        let _guard = DEVICE_LOCK.lock();
+        persist_device(&d, DeviceFiles::default(), false)?;
+    }
+    let _ = refresh_targets_locked();
+    clear_error();
+    Ok(status())
+}
+
+/// 控件/CLI/后台调用：用租户 token 提权并绑定当前设备（registry 的 token 作为优先来源，不落盘）。
+pub fn set_token_impl(token: &str) -> Result<DeviceStatus> {
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("token is required");
+    }
+    let mut d = config::device_settings()
+        .filter(DeviceSettings::enrolled)
+        .ok_or_else(|| anyhow!("device is not enrolled"))?;
+    let registry_token = config::registry_provisioning().tenant_token;
+    let sealed = config::seal_device_secret(token.as_bytes(), config::secret::Kind::ClientToken)?;
+    d.client_token_sealed = Some(sealed);
+    // 本地输入 token：先保存再让统一校验流程使用（若注册表 token 存在会在 verify 中按注册表优先）
+    let _ = registry_token;
+    {
+        let _guard = DEVICE_LOCK.lock();
+        persist_device(&d, DeviceFiles::default(), false)?;
+    }
+    verify_token_locked(true)
+}
+
+/// 清除本地 token 绑定（注册表管理的 token 不允许在客户端清除）。
+pub fn clear_token_impl() -> Result<DeviceStatus> {
+    if config::registry_provisioning().tenant_token.is_some() {
+        bail!("token is managed by Windows registry Provisioning\\TenantToken");
+    }
+    let mut d = config::device_settings()
+        .filter(DeviceSettings::enrolled)
+        .ok_or_else(|| anyhow!("device is not enrolled"))?;
+    let http = device_http(&d, true)?;
+    let (st, res) = http.request("DELETE", "/api/v1/client/token", None, None)?;
+    if st != 200 {
+        bail!("{}", api_error(st, &res));
+    }
+    apply_client_status(&mut d, &res);
+    d.client_token_sealed = None;
+    d.access_token_sealed = None;
+    d.token_expires_at_ms = None;
+    clear_auth_session();
+    {
+        let _guard = DEVICE_LOCK.lock();
+        persist_device(&d, DeviceFiles::default(), false)?;
+    }
+    if let Some(path) = targets_path() {
+        let _ = std::fs::remove_file(path);
+    }
+    clear_error();
+    Ok(status())
+}
+
+fn report_fields() -> Value {
+    let (hostname, os) = crate::sysinfo::host_identity();
+    #[cfg(windows)]
+    let autostart = crate::winsvc::autostart_report();
+    #[cfg(not(windows))]
+    let autostart = Value::Null;
+    let reg = config::registry_provisioning();
+    let d = config::device_settings().unwrap_or_default();
+    json!({
+        "hostname": hostname,
+        "os": os,
+        "osVersion": os,
+        "windowsBuild": crate::sysinfo::windows_build_text(),
+        "arch": std::env::consts::ARCH,
+        "clientVersion": config::VERSION,
+        "identity": reg.identity.unwrap_or(d.identity),
+        "remark": reg.remark.unwrap_or(d.remark),
+        "network": crate::sysinfo::network_info(),
+        "posture": { "autostart": autostart },
+    })
+}
+
+/// 上报本机信息（Windows 版本、网卡地址、自启动状态等）并写回最新角色/6 位 ID/身份备注。
+pub fn report_now() -> Result<DeviceStatus> {
+    let mut d = config::device_settings()
+        .filter(DeviceSettings::enrolled)
+        .ok_or_else(|| anyhow!("device is not enrolled"))?;
+    let http = device_http(&d, true)?;
+    let body = report_fields();
+    let (st, res) = http.request("POST", "/api/v1/client/report", None, Some(&body))?;
+    if st != 200 {
+        bail!("{}", api_error(st, &res));
+    }
+    let before = d.clone();
+    apply_client_status(&mut d, &res);
+    let status_changed = before.short_code != d.short_code
+        || before.role != d.role
+        || before.role_label != d.role_label
+        || before.identity != d.identity
+        || before.remark != d.remark
+        || before.tenant_name != d.tenant_name
+        || before.authorized_tenants_json != d.authorized_tenants_json;
+    if status_changed {
+        let _guard = DEVICE_LOCK.lock();
+        persist_device(&d, DeviceFiles::default(), false)?;
+    }
+    clear_error();
+    Ok(status())
+}
+
+fn auto_enroll_sync(
+    control_url: &str,
+    control_ca_pem: &str,
+    display_name: &str,
+    identity: &str,
+    remark: &str,
+) -> Result<()> {
+    let base = control_url.trim().trim_end_matches('/').to_string();
+    let http = ControlHttp::new(&base, control_ca_pem)?;
+    let (hostname, os) = crate::sysinfo::host_identity();
+    let display_name = if display_name.trim().is_empty() {
+        hostname.clone()
+    } else {
+        display_name.trim().to_string()
+    };
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let key_pem = key.serialize_pem();
+    let spki_der = B64
+        .decode(pem_body(&key.public_key_pem()))
+        .context("decoding generated public key")?;
+    let params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    let csr_pem = params.serialize_request(&key)?.pem()?;
+    let audit_seed: [u8; 32] = rand::random();
+    let audit_key = Ed25519KeyPair::from_seed_unchecked(&audit_seed)
+        .map_err(|_| anyhow!("can't build Ed25519 audit key"))?;
+    let audit_pub = audit_key.public_key().as_ref().to_vec();
+    let base_body = json!({
+        "publicKeySpki": B64.encode(&spki_der),
+        "auditPublicKey": B64.encode(&audit_pub),
+        "deviceClass": "host",
+        "hostname": hostname,
+        "os": std::env::consts::OS,
+        "osVersion": os,
+        "arch": std::env::consts::ARCH,
+        "clientVersion": config::VERSION,
+        "displayName": display_name,
+        "autoApprove": true,
+        "windowsBuild": crate::sysinfo::windows_build_text(),
+        "network": crate::sysinfo::network_info(),
+        "identity": identity.trim(),
+        "remark": remark.trim(),
+    });
+    let (st, challenge) = http.request("POST", "/api/v1/enrollments/challenge", None, Some(&base_body))?;
+    if st != 201 {
+        bail!("{}", api_error(st, &challenge));
+    }
+    let challenge_id = challenge["challengeId"]
+        .as_str()
+        .context("challengeId missing")?
+        .to_string();
+    let nonce = challenge["nonce"].as_str().context("nonce missing")?.to_string();
+    let proof = key.sign(format!("airhand-enroll-v1\n{challenge_id}\n{nonce}").as_bytes())?;
+    let mut submit = base_body.clone();
+    submit["challengeId"] = json!(challenge_id);
+    submit["nonce"] = json!(nonce);
+    submit["csrPem"] = json!(csr_pem);
+    submit["ownershipProof"] = json!(B64.encode(&proof));
+    let (st, submitted) = http.request("POST", "/api/v1/enrollments", None, Some(&submit))?;
+    if st != 201 {
+        bail!("{}", api_error(st, &submitted));
+    }
+    let enrollment_id = submitted["enrollmentId"]
+        .as_str()
+        .context("enrollmentId missing")?
+        .to_string();
+    let poll_proof = B64.encode(key.sign(format!("airhand-enroll-poll-v1\n{enrollment_id}").as_bytes())?);
+    let poll_path = format!("/api/v1/enrollments/{enrollment_id}/poll");
+    let poll_body = json!({ "proof": poll_proof });
+    for _ in 0..20 {
+        let (st, res) = http.request("POST", &poll_path, None, Some(&poll_body))?;
+        if st == 200 {
+            match res["status"].as_str().unwrap_or("") {
+                "approved" => {
+                    let job = EnrollmentJob {
+                        base: base.clone(),
+                        ca_pem: control_ca_pem.to_string(),
+                        key_pem,
+                        audit_seed,
+                        enrollment_id: enrollment_id.clone(),
+                        poll_proof,
+                        display_name: display_name.clone(),
+                    };
+                    finalize_enrollment(&job, &res)?;
+                    info!(device = ?config::device_settings().map(|d| d.device_id), "device auto-enrolled as GuestUser");
+                    return Ok(());
+                }
+                "pending" => {}
+                "denied" | "expired" => bail!("enrollment {}", res["status"].as_str().unwrap_or("failed")),
+                other => bail!("unexpected enrollment status: {other}"),
+            }
+        } else {
+            bail!("{}", api_error(st, &res));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    bail!("auto enrollment did not complete");
+}
+
+static LAST_TOKEN_SYNC: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
+fn clear_binding_remote(d: &DeviceSettings) -> Result<()> {
+    let http = device_http(d, true)?;
+    let (st, res) = http.request("DELETE", "/api/v1/client/token", None, None)?;
+    if st == 200 {
+        Ok(())
+    } else {
+        bail!("{}", api_error(st, &res))
+    }
+}
+
+/// 后台自动接入与同步：无配置时按注册表 ControlUrl/ControlCa 自动以 GuestUser 注册；
+/// 有租户 token（注册表优先，其次本地）时自动验证提权；刷新控制端会话令牌并上报本机信息。
+pub fn sync_connection() -> bool {
+    let result = (|| -> Result<bool> {
+        let reg = config::registry_provisioning();
+        let mut d = config::device_settings().unwrap_or_default();
+        let mut changed = false;
+        let name = if d.name.trim().is_empty() {
+            crate::sysinfo::host_identity().0
+        } else {
+            d.name.clone()
+        };
+        if !d.enrolled() {
+            let Some(url) = reg.control_url.clone().filter(|s| !s.trim().is_empty()) else {
+                return Ok(false);
+            };
+            let ca_pem = match reg.control_ca.clone() {
+                Some(ca) if ca.contains("BEGIN CERTIFICATE") => ca,
+                Some(ca) => std::fs::read_to_string(ca).unwrap_or_default(),
+                None => control_ca_for(&d),
+            };
+            auto_enroll_sync(
+                &url,
+                &ca_pem,
+                &name,
+                reg.identity.as_deref().unwrap_or(""),
+                reg.remark.as_deref().unwrap_or(""),
+            )?;
+            config::reload_link();
+            d = config::device_settings().unwrap_or_default();
+            changed = true;
+        }
+        if !d.enrolled() {
+            return Ok(changed);
+        }
+        let (token, source) = effective_token(&d);
+        let token_key = token.clone().unwrap_or_default();
+        let last = LAST_TOKEN_SYNC.lock().unwrap().clone();
+        let needs_verify = if token.is_some() {
+            last.as_deref() != Some(token_key.as_str())
+                || (d.role == "guest_user" && !d.short_code.is_empty() && last.is_none())
+        } else {
+            last.as_deref().is_some_and(|s| !s.is_empty())
+        };
+        if needs_verify {
+            let http = device_http(&d, true)?;
+            let (st, res) = if let Some(t) = token.as_deref() {
+                http.request("POST", "/api/v1/client/token", None, Some(&json!({ "token": t })))?
+            } else {
+                http.request("DELETE", "/api/v1/client/token", None, None)?
+            };
+            if st == 200 {
+                apply_client_status(&mut d, &res);
+                if source == "registry" {
+                    d.client_token_sealed = None;
+                }
+                d.access_token_sealed = None;
+                d.token_expires_at_ms = None;
+                clear_auth_session();
+                refresh_session_token(&mut d)?;
+                {
+                    let _guard = DEVICE_LOCK.lock();
+                    persist_device(&d, DeviceFiles::default(), false)?;
+                }
+                *LAST_TOKEN_SYNC.lock().unwrap() = Some(token_key.clone());
+                changed = true;
+            } else if st == 401 {
+                // token 无效：不覆盖本地记录，只清空绑定状态
+                set_error(api_error(st, &res));
+                clear_auth_session();
+            } else {
+                bail!("{}", api_error(st, &res));
+            }
+        }
+        // 控制端会话令牌：缺失或 5 分钟内过期就刷新
+        let need_session = role_is_controller(&d.role)
+            && (auth_token().is_none()
+                || d.token_expires_at_ms.unwrap_or(0) <= now_ms() + 300_000);
+        if need_session {
+            let mut fresh = config::device_settings().unwrap_or_default();
+            refresh_session_token(&mut fresh)?;
+            {
+                let _guard = DEVICE_LOCK.lock();
+                persist_device(&fresh, DeviceFiles::default(), false)?;
+            }
+            changed = true;
+        } else if !role_is_controller(&d.role) && TOKEN.borrow().is_some() {
+            clear_auth_session();
+            changed = true;
+        }
+        // 上报机器信息（每次同步一次；含 Windows 版本、网卡、自启动状态）
+        let before = d.clone();
+        match report_now() {
+            Ok(_) => {
+                let now_d = config::device_settings().unwrap_or_default();
+                if before.short_code != now_d.short_code
+                    || before.role != now_d.role
+                    || before.role_label != now_d.role_label
+                    || before.identity != now_d.identity
+                    || before.remark != now_d.remark
+                    || before.tenant_name != now_d.tenant_name
+                    || before.authorized_tenants_json != now_d.authorized_tenants_json
+                {
+                    changed = true;
+                }
+            }
+            Err(e) => warn!("can't report client status: {e:#}"),
+        }
+        Ok(changed)
+    })();
+    match result {
+        Ok(changed) => changed,
+        Err(e) => {
+            set_error(format!("{e:#}"));
+            false
+        }
+    }
+}
+
+pub fn tree_impl(query: Option<&str>) -> Result<Value> {
+    let d = config::device_settings()
+        .filter(DeviceSettings::enrolled)
+        .ok_or_else(|| anyhow!("device is not enrolled"))?;
+    let http = device_http(&d, true)?;
+    let path = match query.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => format!("/api/v1/client/tree?q={}", percent_encode(q)),
+        None => "/api/v1/client/tree".to_string(),
+    };
+    let (st, res) = http.request("GET", &path, None, None)?;
+    if st != 200 {
+        bail!("{}", api_error(st, &res));
+    }
+    Ok(res)
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 // ───────────────────────────── 控制面 HTTP ─────────────────────────────
+
 
 struct ControlHttp {
     agent: ureq::Agent,
@@ -322,7 +854,7 @@ struct ControlHttp {
 
 impl ControlHttp {
     fn new(base: &str, ca_pem: &str) -> Result<Self> {
-        Self::build(base, ca_pem, None)
+        Self::build(base, ca_pem, None, 30)
     }
 
     fn with_client_cert(
@@ -331,10 +863,25 @@ impl ControlHttp {
         cert_pem: &str,
         key_pem: &str,
     ) -> Result<Self> {
-        Self::build(base, ca_pem, Some((cert_pem, key_pem)))
+        Self::build(base, ca_pem, Some((cert_pem, key_pem)), 30)
     }
 
-    fn build(base: &str, ca_pem: &str, client: Option<(&str, &str)>) -> Result<Self> {
+    fn with_client_cert_timeout(
+        base: &str,
+        ca_pem: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        timeout_secs: u64,
+    ) -> Result<Self> {
+        Self::build(base, ca_pem, Some((cert_pem, key_pem)), timeout_secs)
+    }
+
+    fn build(
+        base: &str,
+        ca_pem: &str,
+        client: Option<(&str, &str)>,
+        timeout_secs: u64,
+    ) -> Result<Self> {
         let base = base.trim().trim_end_matches('/');
         if base.is_empty() {
             bail!("control plane URL is required");
@@ -351,8 +898,8 @@ impl ControlHttp {
         let mut builder = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(20)))
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(timeout_secs.min(120))))
+            .timeout_global(Some(Duration::from_secs(timeout_secs)))
             .user_agent(format!(
                 "Airhand/{} ({})",
                 config::VERSION,
@@ -411,6 +958,26 @@ impl ControlHttp {
                 };
                 req.header("content-type", "application/json").send(json)
             }
+            "PATCH" => {
+                let req = self.agent.patch(&url);
+                let req = match bearer {
+                    Some(token) => req.header("authorization", format!("Bearer {token}")),
+                    None => req,
+                };
+                let json = match body {
+                    Some(b) => serde_json::to_string(b)?,
+                    None => String::new(),
+                };
+                req.header("content-type", "application/json").send(json)
+            }
+            "DELETE" => {
+                let _ = body;
+                let req = match bearer {
+                    Some(token) => self.agent.delete(&url).header("authorization", format!("Bearer {token}")),
+                    None => self.agent.delete(&url),
+                };
+                req.call()
+            }
             other => bail!("unsupported HTTP method {other}"),
         }
         .map_err(|e| anyhow!("control plane request failed: {e}"))?;
@@ -454,6 +1021,14 @@ fn control_ca_for(d: &DeviceSettings) -> String {
 
 /// 控制面客户端：已注册设备带客户端证书（`/api/v1/device/*` 要求 mTLS），未注册时（注册流程）不带证书。
 fn device_http(d: &DeviceSettings, require_cert: bool) -> Result<ControlHttp> {
+    device_http_with_timeout(d, require_cert, 30)
+}
+
+fn device_http_with_timeout(
+    d: &DeviceSettings,
+    require_cert: bool,
+    timeout_secs: u64,
+) -> Result<ControlHttp> {
     let ca_pem = control_ca_for(d);
     if !require_cert {
         return ControlHttp::new(&d.control_url, &ca_pem);
@@ -471,7 +1046,138 @@ fn device_http(d: &DeviceSettings, require_cert: bool) -> Result<ControlHttp> {
         config::secret::Kind::DeviceKey,
     )?)
     .context("device private key is not valid UTF-8")?;
-    ControlHttp::with_client_cert(&d.control_url, &ca_pem, &cert_pem, &key_pem)
+    ControlHttp::with_client_cert_timeout(
+        &d.control_url,
+        &ca_pem,
+        &cert_pem,
+        &key_pem,
+        timeout_secs,
+    )
+}
+
+fn agent_http(d: &DeviceSettings) -> Result<ControlHttp> {
+    device_http_with_timeout(d, true, 600)
+}
+
+fn agent_token(d: &DeviceSettings) -> Result<String> {
+    if !matches!(d.role.as_str(), "service_user" | "system_admin") {
+        bail!("AI Agent requires ServiceUser or SystemAdmin role");
+    }
+    let (token, _) = effective_token(d);
+    token.ok_or_else(|| anyhow!("tenant token is required for AI Agent"))
+}
+
+fn agent_path_part(s: &str) -> Result<&str> {
+    if s.is_empty()
+        || s.len() > 128
+        || !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        bail!("invalid identifier");
+    }
+    Ok(s)
+}
+
+pub fn agent_request_impl(method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    if !path.starts_with("/api/v1/agent/") {
+        bail!("unsupported agent path");
+    }
+    let d = config::device_settings()
+        .filter(DeviceSettings::enrolled)
+        .ok_or_else(|| anyhow!("device is not enrolled"))?;
+    let token = agent_token(&d)?;
+    let http = agent_http(&d)?;
+    let (st, res) = http.request(method, path, Some(&token), body)?;
+    if !(200..300).contains(&st) {
+        bail!("{}", api_error(st, &res));
+    }
+    Ok(res)
+}
+
+pub fn agent_config_impl() -> Result<Value> {
+    agent_request_impl("GET", "/api/v1/agent/config", None)
+}
+
+pub fn agent_conversations_impl() -> Result<Value> {
+    agent_request_impl("GET", "/api/v1/agent/conversations", None)
+}
+
+pub fn agent_create_conversation_impl(title: Option<&str>) -> Result<Value> {
+    let body = json!({ "title": title.unwrap_or("").trim() });
+    agent_request_impl("POST", "/api/v1/agent/conversations", Some(&body))
+}
+
+pub fn agent_conversation_impl(id: &str) -> Result<Value> {
+    let id = agent_path_part(id)?;
+    agent_request_impl("GET", &format!("/api/v1/agent/conversations/{id}"), None)
+}
+
+pub fn agent_delete_conversation_impl(id: &str) -> Result<()> {
+    let id = agent_path_part(id)?;
+    let _ = agent_request_impl("DELETE", &format!("/api/v1/agent/conversations/{id}"), None)?;
+    Ok(())
+}
+
+pub fn agent_action_impl(id: &str, kind: &str) -> Result<Value> {
+    if kind != "confirm" && kind != "cancel" {
+        bail!("invalid action kind");
+    }
+    let id = agent_path_part(id)?;
+    agent_request_impl(
+        "POST",
+        &format!("/api/v1/agent/actions/{id}/{kind}"),
+        Some(&json!({})),
+    )
+}
+
+/// 发送消息并逐行转发控制面的 SSE 事件到控制台（`agent-stream`）。
+pub fn agent_send_impl(app: &AppHandle, conversation_id: &str, content: &str) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let cid = agent_path_part(conversation_id)?.to_string();
+    let d = config::device_settings()
+        .filter(DeviceSettings::enrolled)
+        .ok_or_else(|| anyhow!("device is not enrolled"))?;
+    let token = agent_token(&d)?;
+    let http = agent_http(&d)?;
+    let url = format!("{}/api/v1/agent/conversations/{cid}/messages", http.base);
+    let payload = json!({ "content": content }).to_string();
+    let mut resp = http
+        .agent
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .send(payload)
+        .map_err(|e| anyhow!("agent request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let text = resp
+            .body_mut()
+            .with_config()
+            .limit(1 << 20)
+            .read_to_string()
+            .unwrap_or_default();
+        let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        bail!("{}", api_error(status, &value));
+    }
+    let reader = resp.into_body().into_reader();
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).context("reading agent stream")?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else { continue };
+        let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else { continue };
+        let _ = app.emit_to(
+            crate::CONSOLE,
+            "agent-stream",
+            json!({ "conversationId": cid, "event": ev }),
+        );
+    }
+    Ok(())
 }
 
 // ───────────────────────────── 注册（enroll） ─────────────────────────────
@@ -521,16 +1227,23 @@ fn enroll_impl(
         .map_err(|_| anyhow!("can't build Ed25519 audit key"))?;
     let audit_pub = audit_key.public_key().as_ref().to_vec();
 
+    let reg = config::registry_provisioning();
+    let (_host, os_version) = crate::sysinfo::host_identity();
     let base_body = json!({
         "publicKeySpki": B64.encode(&spki_der),
         "auditPublicKey": B64.encode(&audit_pub),
         "deviceClass": "host",
         "hostname": hostname,
         "os": std::env::consts::OS,
-        "osVersion": "",
+        "osVersion": os_version,
         "arch": std::env::consts::ARCH,
         "clientVersion": config::VERSION,
         "displayName": display_name,
+        "autoApprove": true,
+        "windowsBuild": crate::sysinfo::windows_build_text(),
+        "network": crate::sysinfo::network_info(),
+        "identity": reg.identity.as_deref().unwrap_or(""),
+        "remark": reg.remark.as_deref().unwrap_or(""),
     });
 
     let (st, challenge) =
@@ -771,6 +1484,14 @@ fn finalize_enrollment(job: &EnrollmentJob, approved: &Value) -> Result<()> {
         token_expires_at_ms: None,
         user_email: None,
         user_display_name: None,
+        short_code: approved["shortCode"].as_str().unwrap_or("").to_string(),
+        role: "guest_user".into(),
+        role_label: "GuestUser".into(),
+        identity: String::new(),
+        remark: String::new(),
+        tenant_name: String::new(),
+        authorized_tenants_json: String::new(),
+        client_token_sealed: None,
     };
     persist_device(
         &settings,
@@ -1085,6 +1806,20 @@ pub struct Target {
     pub requires_admin_approval: bool,
     #[serde(default)]
     pub force_relay: bool,
+    #[serde(default)]
+    pub short_code: String,
+    #[serde(default)]
+    pub identity: String,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub tenant_name: String,
+    #[serde(default)]
+    pub role_label: String,
+    #[serde(default)]
+    pub controllable: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1147,12 +1882,8 @@ fn save_targets_cache(items: &[Target]) {
     }
 }
 
-fn fetch_targets(http: &ControlHttp, token: &str) -> Result<Vec<Target>> {
-    let (st, res) = http.request("GET", "/api/v1/device/targets", Some(token), None)?;
-    if st == 401 {
-        invalidate_expired_session();
-        bail!("{}", api_error(st, &res));
-    }
+fn fetch_targets(http: &ControlHttp, _token: &str) -> Result<Vec<Target>> {
+    let (st, res) = http.request("GET", "/api/v1/client/targets", None, None)?;
     if st != 200 {
         bail!("{}", api_error(st, &res));
     }
@@ -1186,16 +1917,15 @@ fn refresh_targets_locked() -> Result<Vec<Target>> {
     let d = config::device_settings()
         .filter(DeviceSettings::enrolled)
         .ok_or_else(|| anyhow!("device is not enrolled"))?;
-    let token = auth_token().ok_or_else(|| anyhow!("sign-in required"))?;
     let http = device_http(&d, true)?;
-    let items = fetch_targets(&http, &token)?;
+    let items = fetch_targets(&http, "")?;
     save_targets_cache(&items);
     Ok(items)
 }
 
-/// 界面和本地 MCP 用的目标设备列表：有令牌时尝试刷新，失败回退缓存。
+/// 界面和本地 MCP 用的目标设备列表：尝试刷新，失败回退缓存。
 pub fn targets_best_effort(refresh: bool) -> Vec<Target> {
-    if refresh && auth_token().is_some() {
+    if refresh {
         match refresh_targets_locked() {
             Ok(items) => return items,
             Err(e) => warn!("can't refresh targets: {e:#}"),
@@ -1256,12 +1986,13 @@ pub fn start_background(app: AppHandle) {
 }
 
 fn background_tick(app: &AppHandle) {
+    let synced = sync_connection();
     let Some(d) = config::device_settings().filter(DeviceSettings::enrolled) else {
         return;
     };
     let tick = TICK.fetch_add(1, Ordering::Relaxed);
-    let mut emit = false;
-    let mut mcp_dirty = false;
+    let mut emit = synced;
+    let mut mcp_dirty = synced;
 
     // 服务里的被控端续期后证书文件会变化：托盘重载链路和 MCP，改用新证书
     if let Some(cert) = cert_pem_of(&d)
@@ -1288,9 +2019,7 @@ fn background_tick(app: &AppHandle) {
         }
     }
 
-    // 令牌到期前自动续期（有本次进程登录的密码时）。
-    // 只更新界面状态：控制端服务通过令牌 watch 在下次重连时使用新令牌，现有连接/会话不打断；
-    // MCP 运行时也不在这里重建（避免周期性断开正在使用 MCP 的客户端）。
+    // 旧版“邮箱+密码”登录态续期（仅兼容旧账号登录流程；新客户端走 device token 自动提权）
     let meta = SESSION.lock().unwrap().clone();
     if meta.expires_at_ms > 0 && meta.expires_at_ms <= now_ms() + 180_000 {
         let creds = PASSWORD.lock().unwrap().clone();
@@ -1299,24 +2028,19 @@ fn background_tick(app: &AppHandle) {
                 Ok(_) => emit = true,
                 Err(e) => warn!("can't renew device user token: {e:#}"),
             }
-        } else if meta.expires_at_ms <= now_ms() && TOKEN.borrow().is_some() {
-            TOKEN.send_replace(None);
-            emit = true;
         }
     }
 
-    // 目标设备：登录时刷新，变化才写缓存/通知
-    if auth_token().is_some() {
-        let before = cached_targets();
-        match refresh_targets_locked() {
-            Ok(items) => {
-                if items != before {
-                    emit = true;
-                    mcp_dirty = true;
-                }
+    // 目标设备：刷新（控制端角色由服务端 token 绑定决定；guest 返回空列表）
+    let before = cached_targets();
+    match refresh_targets_locked() {
+        Ok(items) => {
+            if items != before {
+                emit = true;
+                mcp_dirty = true;
             }
-            Err(e) => warn!("can't refresh targets in background: {e:#}"),
         }
+        Err(e) => warn!("can't refresh targets in background: {e:#}"),
     }
 
     if mcp_dirty {
@@ -1407,10 +2131,114 @@ pub async fn device_logout(app: AppHandle) -> Result<DeviceStatus, Problem> {
 }
 
 #[tauri::command]
+pub async fn device_set_token(app: AppHandle, token: String) -> Result<DeviceStatus, Problem> {
+    let result = tauri::async_runtime::spawn_blocking(move || set_token_impl(&token))
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?;
+    match result {
+        Ok(st) => {
+            notify_changed(&app);
+            Ok(st)
+        }
+        Err(e) => {
+            set_error(format!("{e:#}"));
+            notify_changed(&app);
+            Err(Problem::failed(format!("{e:#}")))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn device_clear_token(app: AppHandle) -> Result<DeviceStatus, Problem> {
+    let result = tauri::async_runtime::spawn_blocking(clear_token_impl)
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?;
+    match result {
+        Ok(st) => {
+            notify_changed(&app);
+            Ok(st)
+        }
+        Err(e) => {
+            set_error(format!("{e:#}"));
+            notify_changed(&app);
+            Err(Problem::failed(format!("{e:#}")))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn client_tree(query: Option<String>) -> Result<Value, Problem> {
+    tauri::async_runtime::spawn_blocking(move || tree_impl(query.as_deref()))
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+pub async fn agent_config() -> Result<Value, Problem> {
+    tauri::async_runtime::spawn_blocking(agent_config_impl)
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+pub async fn agent_conversations() -> Result<Value, Problem> {
+    tauri::async_runtime::spawn_blocking(agent_conversations_impl)
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+pub async fn agent_create_conversation(title: Option<String>) -> Result<Value, Problem> {
+    tauri::async_runtime::spawn_blocking(move || agent_create_conversation_impl(title.as_deref()))
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+pub async fn agent_conversation(id: String) -> Result<Value, Problem> {
+    tauri::async_runtime::spawn_blocking(move || agent_conversation_impl(&id))
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+pub async fn agent_delete_conversation(id: String) -> Result<(), Problem> {
+    tauri::async_runtime::spawn_blocking(move || agent_delete_conversation_impl(&id))
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+pub async fn agent_confirm_action(id: String, kind: String) -> Result<Value, Problem> {
+    tauri::async_runtime::spawn_blocking(move || agent_action_impl(&id, &kind))
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+pub async fn agent_send(app: AppHandle, conversation_id: String, content: String) -> Result<(), Problem> {
+    tauri::async_runtime::spawn_blocking(move || agent_send_impl(&app, &conversation_id, &content))
+        .await
+        .map_err(|e| Problem::failed(e.to_string()))?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
 pub async fn device_refresh(app: AppHandle) -> Result<DeviceStatus, Problem> {
     let result = tauri::async_runtime::spawn_blocking(move || {
-        refresh_runtime_impl()?;
-        let _ = refresh_targets_locked();
+        let _ = sync_connection();
+        if config::device_settings().is_some_and(|d| d.enrolled()) {
+            refresh_runtime_impl()?;
+            let _ = report_now();
+            let _ = refresh_targets_locked();
+        }
         Ok::<(), anyhow::Error>(())
     })
     .await
@@ -1433,7 +2261,7 @@ pub async fn device_refresh(app: AppHandle) -> Result<DeviceStatus, Problem> {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage:\n  airhand device status\n  airhand device enroll --control-url URL [--ca FILE] [--name NAME]\n  airhand device login --email EMAIL (--password-file FILE | --password-stdin)\n  airhand device refresh\n  airhand device renew\n  airhand device logout"
+        "usage:\n  airhand device status\n  airhand device enroll --control-url URL [--ca FILE] [--name NAME]\n  airhand device token --token-file FILE\n  airhand device clear-token\n  airhand device sync\n  airhand device login --email EMAIL (--password-file FILE | --password-stdin)\n  airhand device refresh\n  airhand device renew\n  airhand device logout"
     );
     2
 }
@@ -1456,6 +2284,7 @@ pub fn cli(args: &[String]) -> i32 {
     let mut name = String::new();
     let mut email = String::new();
     let mut password_file: Option<PathBuf> = None;
+    let mut token_file: Option<PathBuf> = None;
     let mut password_stdin = false;
     let mut i = 1;
     while i < args.len() {
@@ -1470,6 +2299,7 @@ pub fn cli(args: &[String]) -> i32 {
             "--name" => name = next(&mut i).unwrap_or_default(),
             "--email" => email = next(&mut i).unwrap_or_default(),
             "--password-file" => password_file = next(&mut i).map(PathBuf::from),
+            "--token-file" => token_file = next(&mut i).map(PathBuf::from),
             "--password-stdin" => password_stdin = true,
             other => {
                 eprintln!("airhand device: unknown option {other}");
@@ -1561,12 +2391,54 @@ pub fn cli(args: &[String]) -> i32 {
                 }
             }
         }
-        "refresh" => {
-            if let Err(e) = refresh_runtime_impl() {
-                eprintln!("airhand device: {e:#}");
-                return 1;
+        "token" => {
+            let Some(path) = token_file else {
+                eprintln!("airhand device: --token-file is required");
+                return usage();
+            };
+            let token = match std::fs::read_to_string(&path) {
+                Ok(t) => t.trim().to_string(),
+                Err(e) => {
+                    eprintln!("airhand device: can't read {}: {e}", path.display());
+                    return 1;
+                }
+            };
+            match set_token_impl(&token) {
+                Ok(_) => {
+                    print_status();
+                    0
+                }
+                Err(e) => {
+                    eprintln!("airhand device: {e:#}");
+                    1
+                }
             }
-            let _ = refresh_targets_locked();
+        }
+        "clear-token" => match clear_token_impl() {
+            Ok(_) => {
+                print_status();
+                0
+            }
+            Err(e) => {
+                eprintln!("airhand device: {e:#}");
+                1
+            }
+        },
+        "sync" => {
+            sync_connection();
+            print_status();
+            0
+        }
+        "refresh" => {
+            sync_connection();
+            if config::device_settings().is_some_and(|d| d.enrolled()) {
+                if let Err(e) = refresh_runtime_impl() {
+                    eprintln!("airhand device: {e:#}");
+                    return 1;
+                }
+                let _ = report_now();
+                let _ = refresh_targets_locked();
+            }
             print_status();
             0
         }

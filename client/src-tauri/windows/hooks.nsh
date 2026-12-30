@@ -511,9 +511,10 @@ FunctionEnd
     ${EndIf}
   ${EndIf}
   ; 升级前本会话里开着托盘：以登录的用户的身份重新打开（不是提升了权限的安装程序的身份）。
+  ; 默认只进托盘后台，不弹出主窗口打扰用户（--background，见 src/lib.rs 的 BACKGROUND_ARG）。
   ; 完成页上勾着"运行 Airhand"的话还会再打开一次，单实例只留一个
   ${If} $AirhandRelaunch = 1
-    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "--background"
   ${EndIf}
 !macroend
 

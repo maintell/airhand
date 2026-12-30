@@ -3,7 +3,23 @@
 // 会话和桌面版一样走 WebSocket（console.ts），连的是同一个端口的 `/ws`。网页版自己的：
 // * 剪贴板在浏览器里同步（navigator.clipboard），规则与桌面版相同：只同步连接之后的变化，并抑制回声；
 // * 没有被控端、托盘和窗口；"我的设备"不保存。
-import type { AppInfo, Backend, Command, ConnectionGate, ConnectOptions, Problem, SavedDevice, SessionEvent, SessionInfo } from "../api";
+import type {
+  AgentConfig,
+  AgentConversation,
+  AgentConversationDetail,
+  AppInfo,
+  Backend,
+  Command,
+  ConnectionGate,
+  ConnectOptions,
+  DeviceApi,
+  DeviceStatus,
+  DeviceTree,
+  Problem,
+  SavedDevice,
+  SessionEvent,
+  SessionInfo,
+} from "../api";
 import { ConsoleLink, type MediaView } from "../console";
 import { getLang } from "../i18n";
 import { THEME_KEY, type ThemePref } from "../theme";
@@ -55,6 +71,24 @@ function pageUrl(rel: string): string {
   return new URL(rel, location.href).toString()
 }
 
+async function jsonOrThrow<T>(res: Response): Promise<T> {
+  const text = await res.text()
+  let data: unknown = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      data = text
+    }
+  }
+  if (!res.ok) {
+    const err = data && typeof data === "object" ? (data as { error?: { message?: string }; message?: string }) : null
+    const msg = err?.error?.message || err?.message || (typeof data === "string" && data.trim()) || `HTTP ${res.status}`
+    throw new Error(msg)
+  }
+  return data as T
+}
+
 class WebConsole extends ConsoleLink implements Backend {
   readonly kind = "web" as const;
   /** 在浏览器的标签页里，没有自己的窗口 */
@@ -90,23 +124,135 @@ class WebConsole extends ConsoleLink implements Backend {
     return this.configPromise;
   }
 
+  readonly device: DeviceApi = {
+    status: async () => (await jsonOrThrow<DeviceStatus>(await fetch(pageUrl("api/client/status"), { credentials: "same-origin" }))),
+    enroll: async () => {
+      throw new Error("The web console enrolls automatically; configure AIRHAND_CONTROL_URL and AIRHAND_CONTROL_CA")
+    },
+    cancelEnroll: async () => (await this.device.status()),
+    login: async () => {
+      throw new Error("The web console uses tenant tokens instead of account login")
+    },
+    logout: async () => (await this.device.status()),
+    refresh: async () => (await jsonOrThrow<DeviceStatus>(await fetch(pageUrl("api/client/report"), { method: "POST", credentials: "same-origin" }))),
+    onChanged: () => () => {},
+    setToken: async (token: string) => {
+      const next = await jsonOrThrow<DeviceStatus>(await fetch(pageUrl("api/client/token"), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      }))
+      this.reconnectNow()
+      return next
+    },
+    clearToken: async () => {
+      const next = await jsonOrThrow<DeviceStatus>(await fetch(pageUrl("api/client/token"), {
+        method: "DELETE",
+        credentials: "same-origin",
+      }))
+      this.reconnectNow()
+      return next
+    },
+    tree: async (query?: string) => {
+      const url = new URL("api/client/tree", location.href)
+      if (query && query.trim()) url.searchParams.set("q", query.trim())
+      return jsonOrThrow<DeviceTree>(await fetch(url, { credentials: "same-origin" }))
+    },
+    report: async () => (await this.device.refresh()),
+    agentConfig: async () => jsonOrThrow<AgentConfig>(
+      await fetch(pageUrl("api/agent/config"), { credentials: "same-origin" }),
+    ),
+    agentConversations: async () => jsonOrThrow<{ items: AgentConversation[] }>(
+      await fetch(pageUrl("api/agent/conversations"), { credentials: "same-origin" }),
+    ),
+    agentCreateConversation: async (title?: string) => jsonOrThrow<AgentConversation>(
+      await fetch(pageUrl("api/agent/conversations"), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: title ?? "" }),
+      }),
+    ),
+    agentConversation: async (id: string) => jsonOrThrow<AgentConversationDetail>(
+      await fetch(pageUrl(`api/agent/conversations/${encodeURIComponent(id)}`), { credentials: "same-origin" }),
+    ),
+    agentDeleteConversation: async (id: string) => {
+      const res = await fetch(pageUrl(`api/agent/conversations/${encodeURIComponent(id)}`), {
+        method: "DELETE",
+        credentials: "same-origin",
+      })
+      if (!res.ok) await jsonOrThrow<unknown>(res)
+    },
+    agentAction: async (id: string, kind: "confirm" | "cancel") => {
+      await jsonOrThrow<unknown>(await fetch(
+        pageUrl(`api/agent/actions/${encodeURIComponent(id)}/${kind}`),
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        },
+      ))
+    },
+    agentSend: async (id: string, content: string, onEvent: (ev: { type?: string; text?: string; message?: string }) => void) => {
+      const res = await fetch(pageUrl(`api/agent/conversations/${encodeURIComponent(id)}/messages`), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({ content }),
+      })
+      if (!res.ok) await jsonOrThrow<unknown>(res)
+      if (!res.body) throw new Error("streaming response is not supported by this browser")
+      const reader = res.body.getReader()
+      const dec = new TextDecoder()
+      let buf = ""
+      let failed = ""
+      const handleLine = (line: string) => {
+        if (!line.startsWith("data:")) return
+        try {
+          const ev = JSON.parse(line.slice(5).trim()) as { type?: string; text?: string; message?: string }
+          if (ev.type === "error" && ev.message) {
+            failed = ev.message
+            onEvent(ev)
+          } else if (ev.type === "delta" && ev.text) {
+            onEvent({ type: "delta", text: ev.text })
+          }
+        } catch {
+          /* ignore malformed line */
+        }
+      }
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        const lines = buf.split("\n")
+        buf = lines.pop() ?? ""
+        for (const line of lines) handleLine(line)
+      }
+      buf += dec.decode()
+      if (buf) handleLine(buf)
+      if (failed) throw new Error(failed)
+    },
+  };
+
   override async appInfo(): Promise<AppInfo> {
     const cfg = await this.v11Config();
     if (cfg.protocolVersion === 11) {
-      // v11 同源挂载在控制面 /console/：没登录时跳到管理后台登录页（登录后回到本页）
-      const me = await fetch(pageUrl("api/me"), { credentials: "same-origin" }).catch(() => null);
-      if (me && me.status === 401) {
-        const next = location.pathname + location.search;
-        location.assign("/admin/?next=" + encodeURIComponent(next));
-        return new Promise<AppInfo>(() => {});
-      }
+      // v11：Web 控制台本身也是一个客户端；GuestUser/TenantUser 没有控制端会话，不能等 WebSocket 才给出界面信息。
+      const status = await this.device.status().catch(() => null);
+      this.protocol = 11;
+      return {
+        version: "web",
+        server: cfg.relay?.endpoint ?? "",
+        pinned: !!cfg.relay?.fingerprint,
+        hostname: status?.name ?? status?.deviceId ?? "Airhand Web",
+        protocolVersion: 11,
+        lang: getLang(),
+      };
     }
-    // 界面语言由浏览器决定
+    // 旧版网页控制台：界面语言由浏览器决定
     const info = await super.appInfo();
-    if (cfg.protocolVersion === 11) {
-      // v11：设备来自控制面的 targets（loadDevices）；server 用固定分组键与 SavedDevice.server 对应
-      return { ...info, protocolVersion: 11, server: "v11", pinned: true, lang: getLang() };
-    }
     return { ...info, lang: getLang() };
   }
 
@@ -278,12 +424,11 @@ class WebConsole extends ConsoleLink implements Backend {
   onWindowFullscreenExit() {
     return () => {};
   }
-  // 旧版网页控制台不保存"我的设备"；v11 从控制面 /api/targets 读取当前用户可连接的设备。
+  // 旧版网页控制台不保存"我的设备"；v11 从控制面 /api/client/targets 读取当前角色可连接的设备。
   async loadDevices() {
     const cfg = await this.v11Config();
     if (cfg.protocolVersion !== 11) return null;
-    const res = await fetch(pageUrl("api/targets"), { credentials: "same-origin" });
-    if (res.status === 401) throw { kind: "notConnected" } satisfies Problem;
+    const res = await fetch(pageUrl("api/client/targets"), { credentials: "same-origin" });
     if (!res.ok) return [];
     const data = (await res.json()) as { items?: V11Target[] };
     return (data.items ?? []).map((t) => ({

@@ -4,6 +4,7 @@ pub mod admin;
 pub mod agent;
 pub mod audit;
 pub mod auth;
+pub mod client;
 pub mod console_proxy;
 pub mod devices;
 pub mod enrollments;
@@ -11,6 +12,7 @@ pub mod internal;
 pub mod policies;
 pub mod sessions;
 pub mod system;
+pub mod tokens;
 pub mod users;
 pub mod web;
 
@@ -35,6 +37,8 @@ pub fn public_router(state: Arc<AppState>) -> axum::Router {
         .merge(policies::router())
         .merge(enrollments::router())
         .merge(devices::router())
+        .merge(client::router())
+        .merge(tokens::router())
         .merge(sessions::router())
         .merge(audit::router())
         .merge(agent::router())

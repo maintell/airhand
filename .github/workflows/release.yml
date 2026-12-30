@@ -40,6 +40,7 @@
 # Docker 镜像（linux/amd64 + linux/arm64）推送到这个仓库的 GitHub Container Registry，显示在仓库首页右侧的 Packages 里：
 #   ghcr.io/<owner>/airhand-server       中转服务器（server/Dockerfile）
 #   ghcr.io/<owner>/airhand-web          网页控制台（web/Dockerfile）
+#   ghcr.io/<owner>/airhand-control      控制面（control/Dockerfile，构建前先编译 control/admin 前端产物）
 # 标签：每个版本都打 V（如 0.4.0-rc.1）；正式版另外更新 X.Y（如 0.4）和 latest。
 # 每个平台在原生机器上编译（不用 QEMU 模拟），先只按摘要推送、不打标签；所有平台都编译成功后，在 Publish 里公开 Release 之前
 # 合成多平台镜像、打上标签。用的是 GITHUB_TOKEN，不用另外配置 Secret。
@@ -132,7 +133,7 @@ jobs:
             echo "- Pre-release: $prerelease"
             echo "- Server: \`$AIRHAND_SERVER\`"
             echo "- Updates from: \`$AIRHAND_UPDATE_REPO\`"
-            echo "- Docker images: \`$registry/airhand-server\`, \`$registry/airhand-web\`"
+            echo "- Docker images: \`$registry/airhand-server\`, \`$registry/airhand-web\`, \`$registry/airhand-control\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ───────────── 桌面客户端 ─────────────
@@ -538,7 +539,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [server, web]
+        image: [server, web, control]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -566,6 +567,15 @@ jobs:
       # 网页控制台菜单里显示的版本号（web/Cargo.toml），和其它各端一样以 tag 为准
       - name: Set version
         run: node .github/scripts/set-version.mjs "$VERSION"
+
+      # 控制面镜像里带管理后台页面（control/Dockerfile 会 COPY control/admin/dist）；dist 不提交，构建镜像前现做
+      - name: Build control admin console
+        if: matrix.image == 'control'
+        working-directory: control/admin
+        run: |
+          npm install -g pnpm@10
+          pnpm install --frozen-lockfile
+          pnpm build
 
       - uses: docker/setup-buildx-action@v4
 
@@ -690,6 +700,7 @@ jobs:
           |---|---|
           | Relay server | \`$REGISTRY/airhand-server:$v\` |
           | Web console | \`$REGISTRY/airhand-web:$v\` |
+          | Control plane | \`$REGISTRY/airhand-control:$v\` |
 
           The repository's \`docker-compose.yml\` and \`web/docker-compose.yml\` use these images: upgrade with \`docker compose pull && docker compose up -d\` (back up the relay's \`data/\` first). See [Deployment → Images and upgrades](https://github.com/$GH_REPO/blob/$TAG/docs/deploy.md#images-and-upgrades).
 
@@ -709,7 +720,7 @@ jobs:
       - name: Tag Docker images
         run: |
           base="${VERSION%%-*}" # 0.4.0-rc.1 → 0.4.0
-          for image in server web; do
+          for image in server web control; do
             repo="$REGISTRY/airhand-$image"
             sources=()
             for f in digests/"$image"-*; do
@@ -726,6 +737,7 @@ jobs:
             case "$image" in
               server) desc="Airhand relay server" ;;
               web) desc="Airhand web console: the controller in a container, used from a browser" ;;
+              control) desc="Airhand control plane: device enrollment, tenant tokens, roles and Open API" ;;
             esac
             docker buildx imagetools create "${tags[@]}" \
               --annotation "index:org.opencontainers.image.title=airhand-$image" \

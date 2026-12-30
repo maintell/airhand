@@ -875,14 +875,12 @@ function DevicePage() {
   const [controlUrl, setControlUrl] = useState("");
   const [caPem, setCaPem] = useState("");
   const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const [token, setToken] = useState("");
   const [reEnroll, setReEnroll] = useState(false);
   const urlId = useId();
   const caId = useId();
   const nameId = useId();
-  const emailId = useId();
-  const passwordId = useId();
+  const tokenId = useId();
 
   useEffect(() => {
     if (status?.controlUrl) setControlUrl(status.controlUrl);
@@ -929,19 +927,30 @@ function DevicePage() {
       if (next) setReEnroll(false);
     });
   };
-  const login = (e: FormEvent) => {
+  const bindToken = (e: FormEvent) => {
     e.preventDefault();
-    if (!email.trim() || !password || busy) return;
-    void run("login", () =>
-      api.device!.login(email.trim(), password).then((next) => {
-        setPassword("");
-        return next;
-      }),
-    );
+    if (!token.trim() || busy) return;
+    void run("token", () => api.device!.setToken(token.trim())).then((next) => {
+      if (next) setToken("");
+    });
   };
-  const expires = status.tokenExpiresAtMs
-    ? new Date(status.tokenExpiresAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    : "";
+  const clearToken = () => {
+    if (busy) return;
+    void run("clearToken", () => api.device!.clearToken());
+  };
+  const webClient = api.kind === "web";
+  const role = status.role ?? "guest_user";
+  const roleLabel = status.roleLabel ?? "GuestUser";
+  const tokenSource = status.tokenSource && status.tokenSource !== "none" ? status.tokenSource : null;
+  const tokenSourceText = tokenSource === "registry"
+    ? t("device.tokenSourceRegistry")
+    : tokenSource === "local"
+      ? t("device.tokenSourceLocal")
+      : tokenSource === "env"
+        ? t("device.tokenSourceEnv")
+        : t("device.tokenSourceNone");
+  const managed = status.tokenManaged === true;
+  const authorized = status.authorizedTenants ?? [];
 
   return (
     <>
@@ -968,6 +977,32 @@ function DevicePage() {
             >
               <span className="row-value">{status.name || "—"}</span>
             </Row>
+            <Row title={t("device.shortCode")}>
+              <span className="row-value mono" style={{ fontSize: 18, letterSpacing: 1 }}>
+                {status.shortCode || "—"}
+              </span>
+              {status.shortCode && <CopyButton text={status.shortCode} />}
+            </Row>
+            <Row
+              title={t("device.role")}
+              desc={<>
+                <span className="block">{roleLabel}（{role}）</span>
+                {status.tenantName && <span className="block">{t("device.tenant")}: {status.tenantName}</span>}
+                {authorized.length > 0 && (
+                  <span className="block">{t("device.authorizedTenants")}: {authorized.map((x) => x.name).join("、")}</span>
+                )}
+              </>}
+            >
+              <span className="row-value">{roleLabel}</span>
+            </Row>
+            {(status.identity || status.remark) && (
+              <Row
+                title={t("device.identity")}
+                desc={status.remark ? <span className="block">{t("device.remark")}: {status.remark}</span> : undefined}
+              >
+                <span className="row-value">{status.identity || "—"}</span>
+              </Row>
+            )}
             <Row title={t("device.deviceId")}>
               <span className="row-value mono">{status.deviceId}</span>
               <CopyButton text={status.deviceId ?? ""} />
@@ -1042,7 +1077,7 @@ function DevicePage() {
             </form>
           </div>
         )}
-        {enrolled && !showForm && (
+        {enrolled && !showForm && !webClient && (
           <div className="row">
             <button type="button" className="text-btn" disabled={pending || !!busy} onClick={() => setReEnroll(true)}>
               {t("device.reEnroll")}
@@ -1050,53 +1085,53 @@ function DevicePage() {
           </div>
         )}
       </Group>
-      <Group title={t("device.account")}>
-        {!enrolled ? (
-          <div className="row">
-            <div className="row-text"><div className="row-desc">{t("device.enrollFirst")}</div></div>
-          </div>
-        ) : status.loggedIn ? (
+      {enrolled && (
+        <Group title={t("device.token")} foot={t("device.tokenDesc")}>
           <Row
-            title={status.userDisplayName || status.userEmail || t("device.loggedInAs")}
+            title={t("device.token")}
             desc={<>
-              {status.userDisplayName && status.userEmail && <span className="block">{status.userEmail}</span>}
-              {expires && <span className="block">{t("device.expiresAt", { time: expires })}</span>}
+              <span className="block">{tokenSourceText}</span>
+              {managed && <span className="block">{t("device.tokenManagedHint")}</span>}
             </>}
           >
-            <button type="button" className="ghost-btn small" disabled={!!busy}
-              onClick={() => void run("logout", () => api.device!.logout())}>
-              <IconLogOut size={14} />{t("device.logout")}
-            </button>
+            {status.tokenPresent && !managed && (
+              <button type="button" className="ghost-btn small" disabled={!!busy} onClick={clearToken}>
+                <IconTrash size={14} />{t("device.tokenClear")}
+              </button>
+            )}
           </Row>
-        ) : (
-          <div className="row stack">
-            <form className="form" onSubmit={login}>
-              {status.sessionExpired && (
-                <div className="alert warn" role="status">
-                  <IconInfo size={16} /><span className="alert-text">{t("device.sessionExpired")}</span>
+          {!managed && (
+            <div className="row stack">
+              <form className="form" onSubmit={bindToken}>
+                <div className="field">
+                  <label className="field-label" htmlFor={tokenId}>{t("device.token")}</label>
+                  <input id={tokenId} name="tenantToken" type="password" className="text-input mono" value={token}
+                    placeholder={t("device.tokenPlaceholder")} autoComplete="off" spellCheck={false}
+                    disabled={!!busy} onChange={(e) => setToken(e.target.value)} />
                 </div>
-              )}
-              <div className="field">
-                <label className="field-label" htmlFor={emailId}>{t("device.email")}</label>
-                <input id={emailId} name="email" type="email" className="text-input" required value={email}
-                  autoComplete="username" spellCheck={false} disabled={!!busy}
-                  onChange={(e) => setEmail(e.target.value)} />
-              </div>
-              <div className="field">
-                <label className="field-label" htmlFor={passwordId}>{t("device.password")}</label>
-                <input id={passwordId} name="password" type="password" className="text-input" required value={password}
-                  autoComplete="current-password" disabled={!!busy}
-                  onChange={(e) => setPassword(e.target.value)} />
-              </div>
-              <div className="form-actions">
-                <button type="submit" className="primary-btn" disabled={!!busy || !email.trim() || !password}>
-                  {busy === "login" ? t("device.loggingIn") : t("device.login")}
-                </button>
-              </div>
-            </form>
+                <div className="form-actions">
+                  <button type="submit" className="primary-btn" disabled={!!busy || !token.trim()}>
+                    {busy === "token" ? t("device.tokenBinding") : t("device.tokenBind")}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+          {role === "guest_user" && (
+            <div className="row">
+              <div className="row-text"><div className="row-desc">{t("device.guestHint")}</div></div>
+            </div>
+          )}
+          {role === "tenant_user" && (
+            <div className="row">
+              <div className="row-text"><div className="row-desc">{t("device.tenantUserHint")}</div></div>
+            </div>
+          )}
+          <div className="row">
+            <div className="row-text"><div className="row-desc">{t("device.autoEnrollHint")}</div></div>
           </div>
-        )}
-      </Group>
+        </Group>
+      )}
       <Group title={t("device.connection")} foot={t("route.apply")}>
         <RoutePreference />
       </Group>

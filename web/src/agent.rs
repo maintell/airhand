@@ -88,11 +88,17 @@ fn tool_error_json(e: &airhand_mcp::ToolError) -> Value {
     json!({"ok": false, "code": e.code, "error": e.message, "hint": e.hint})
 }
 
-async fn build_task(app: &V11App, cookie: &str, device_id: &str) -> Result<Arc<TaskEntry>, (StatusCode, Json<Value>)> {
+async fn build_task(app: &V11App, _cookie: &str, device_id: &str) -> Result<Arc<TaskEntry>, (StatusCode, Json<Value>)> {
     let auth = app
-        .auth_cookie(cookie)
+        .client_session_token()
         .await
-        .map_err(|e| json_error(StatusCode::UNAUTHORIZED, "unauthorized", e))?;
+        .map_err(|resp| {
+            json_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                format!("client session token failed ({})", resp.status()),
+            )
+        })?;
     let rt = app.runtime().await;
     let rt_device = decode_uuid(&app.cfg.device_id)
         .ok_or_else(|| json_error(StatusCode::INTERNAL_SERVER_ERROR, "bad_config", "device.json deviceId invalid"))?;

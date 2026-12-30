@@ -178,11 +178,12 @@ function ConnectCardV11() {
         <span className="alert-text">{t("device.waitingApproval")}</span>
       </div>
     );
-  } else if (!device.loggedIn) {
+  } else if (device.role === "guest_user" || device.role === "tenant_user" || !device.loggedIn) {
+    const restrictedRole = device.role === "tenant_user" ? "tenant_user" : "guest_user";
     content = (
       <div className="alert warn" role="status">
         <IconWarn size={16} />
-        <span className="alert-text">{device.sessionExpired ? t("device.sessionExpired") : t("device.signInHint")}</span>
+        <span className="alert-text">{t(restrictedRole === "tenant_user" ? "device.tenantUserHint" : "device.guestHint")}</span>
         <button type="button" className="ghost-btn small" onClick={settings}>{t("device.openSettings")}</button>
       </div>
     );
@@ -190,12 +191,15 @@ function ConnectCardV11() {
     content = (
       <>
         <div className="field">
-          <div className="field-label"><span>{t("device.account")}</span></div>
-          <div className="row-value">{device.userDisplayName || device.userEmail}</div>
+          <div className="field-label"><span>{t("device.role")}</span></div>
+          <div className="row-value">
+            {device.roleLabel || "—"}
+            {device.identity ? ` · ${device.identity}` : ""}
+          </div>
         </div>
         <div className="field">
           <div className="field-label"><span>{t("devices.title")}</span></div>
-          <div className="row-value">{t("device.signInHint")}</div>
+          <div className="row-value">{t("connect.chooseDevice")}</div>
         </div>
         {!online && (
           <div className="alert warn" role="status">

@@ -86,6 +86,50 @@ export interface Device {
   approvedBy?: string | null
   approvedAt?: string | null
   createdAt: string
+  shortCode?: string | null
+  identity?: string | null
+  remark?: string | null
+  role?: string | null
+  roleLabel?: string | null
+  tenantName?: string | null
+  windowsBuild?: string | null
+  network?: {
+    name?: string
+    ip?: string
+    prefix?: number
+    mask?: string
+    mac?: string | null
+    addresses?: { address?: string; family?: string; prefixLen?: number; netmask?: string }[]
+  }[]
+}
+
+export interface TokenDevice {
+  deviceId: string
+  shortCode: string
+  displayName: string
+  hostname: string
+  os: string
+  status: string
+  lastSeenAt?: string | null
+  verifiedAt?: string | null
+}
+
+export interface ApiToken {
+  id: string
+  name: string
+  role: string
+  roleLabel: string
+  tenantId: string
+  tenantIds?: string[]
+  identity?: string
+  remark?: string
+  tokenPrefix?: string
+  createdAt?: string
+  expiresAt?: string | null
+  revokedAt?: string | null
+  lastUsedAt?: string | null
+  boundDeviceCount: number
+  devices?: TokenDevice[]
 }
 
 export interface Enrollment {

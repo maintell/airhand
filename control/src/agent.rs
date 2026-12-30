@@ -1202,6 +1202,10 @@ fn audit_tool_call(
 
 // ───────────────────────────── 只读工具 ─────────────────────────────
 
+fn cross_tenant(user: &AuthUser) -> bool {
+    user.roles.iter().any(|r| r == "service_user" || r == "system_admin")
+}
+
 pub fn execute_read(
     conn: &Connection,
     user: &AuthUser,
@@ -1209,6 +1213,7 @@ pub fn execute_read(
     args: &Value,
 ) -> Result<Value, ApiError> {
     let tenant = &user.tenant_id;
+    let tenant_opt: Option<&str> = if cross_tenant(user) { None } else { Some(tenant.as_str()) };
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -1219,9 +1224,11 @@ pub fn execute_read(
             let class = opt_str(args, "class");
             let status = opt_str(args, "status");
             let mut stmt = conn.prepare(
-                "SELECT id, display_name, device_class, status, os, last_seen_at FROM devices WHERE tenant_id=?1 ORDER BY display_name, id LIMIT ?2",
+                "SELECT id, display_name, device_class, status, os, last_seen_at, tenant_id,
+                        COALESCE(short_code,''), COALESCE(identity,''), COALESCE(remark,'')
+                 FROM devices WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY display_name, id LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![tenant, limit * 5], |r| {
+            let rows = stmt.query_map(params![tenant_opt, limit * 5], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1229,12 +1236,16 @@ pub fn execute_read(
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
                 ))
             })?;
             let now = now_ms();
             let mut items = Vec::new();
             for row in rows {
-                let (id, display_name, device_class, st, os, last_seen) = row?;
+                let (id, display_name, device_class, st, os, last_seen, tenant_id, short_code, identity, remark) = row?;
                 if class.as_deref().is_some_and(|c| c != device_class)
                     || status.as_deref().is_some_and(|s| s != st)
                 {
@@ -1242,7 +1253,11 @@ pub fn execute_read(
                 }
                 items.push(json!({
                     "id": id,
+                    "tenantId": tenant_id,
+                    "shortCode": short_code,
                     "displayName": display_name,
+                    "identity": identity,
+                    "remark": remark,
                     "deviceClass": device_class,
                     "status": st,
                     "os": os,
@@ -1260,9 +1275,10 @@ pub fn execute_read(
             let row = conn
                 .query_row(
                     "SELECT id, display_name, hostname, os, os_version, arch, client_version, device_class,
-                            management_mode, status, group_id, owner_user_id, tags_json, last_seen_at, last_ip, created_at
-                     FROM devices WHERE id=?1 AND tenant_id=?2",
-                    params![id, tenant],
+                            management_mode, status, group_id, owner_user_id, tags_json, last_seen_at, last_ip, created_at,
+                            tenant_id, COALESCE(short_code,''), COALESCE(identity,''), COALESCE(remark,'')
+                     FROM devices WHERE id=?1 AND (?2 IS NULL OR tenant_id=?2)",
+                    params![id, tenant_opt],
                     |r| {
                         Ok(json!({
                             "id": r.get::<_, String>(0)?,
@@ -1280,7 +1296,11 @@ pub fn execute_read(
                             "tags": serde_json::from_str::<Value>(&r.get::<_, String>(12)?).unwrap_or_default(),
                             "lastSeenAt": r.get::<_, Option<i64>>(13)?.map(rfc3339),
                             "lastIp": r.get::<_, Option<String>>(14)?,
-                            "createdAt": rfc3339(r.get::<_, i64>(15)?)
+                            "createdAt": rfc3339(r.get::<_, i64>(15)?),
+                            "tenantId": r.get::<_, String>(16)?,
+                            "shortCode": r.get::<_, String>(17)?,
+                            "identity": r.get::<_, String>(18)?,
+                            "remark": r.get::<_, String>(19)?
                         }))
                     },
                 )
@@ -1291,10 +1311,10 @@ pub fn execute_read(
         "list_sessions" => {
             let mut stmt = conn.prepare(
                 "SELECT id, controller_device_id, controller_user_id, target_device_id, status, route, force_relay, started_at, ended_at, created_at
-                 FROM sessions WHERE tenant_id=?1 ORDER BY id DESC LIMIT ?2",
+                 FROM sessions WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY id DESC LIMIT ?2",
             )?;
             let items = stmt
-                .query_map(params![tenant, limit], |r| {
+                .query_map(params![tenant_opt, limit], |r| {
                     Ok(json!({
                         "id": r.get::<_, i64>(0)?,
                         "controllerDeviceId": r.get::<_, String>(1)?,
@@ -1319,8 +1339,8 @@ pub fn execute_read(
             let row = conn
                 .query_row(
                     "SELECT id, controller_device_id, controller_user_id, target_device_id, status, route, force_relay, requested_scopes, granted_scopes, started_at, ended_at, created_at
-                     FROM sessions WHERE id=?1 AND tenant_id=?2",
-                    params![id, tenant],
+                     FROM sessions WHERE id=?1 AND (?2 IS NULL OR tenant_id=?2)",
+                    params![id, tenant_opt],
                     |r| {
                         Ok(json!({
                             "id": r.get::<_, i64>(0)?,
@@ -1346,9 +1366,9 @@ pub fn execute_read(
             let status = opt_str(args, "status");
             let mut stmt = conn.prepare(
                 "SELECT id, device_class, display_name, hostname, os, status, created_at, expires_at, reviewed_at, review_reason
-                 FROM device_enrollments WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT ?2",
+                 FROM device_enrollments WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY created_at DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![tenant, limit * 5], |r| {
+            let rows = stmt.query_map(params![tenant_opt, limit * 5], |r| {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "deviceClass": r.get::<_, String>(1)?,
@@ -1380,9 +1400,9 @@ pub fn execute_read(
             let kind = opt_str(args, "kind");
             let mut stmt = conn.prepare(
                 "SELECT id, kind, status, requested_by_user_id, requested_by_device_id, target_device_id, session_id, action_json, created_at, expires_at
-                 FROM approvals WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT ?2",
+                 FROM approvals WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY created_at DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![tenant, limit * 5], |r| {
+            let rows = stmt.query_map(params![tenant_opt, limit * 5], |r| {
                 let action: Option<String> = r.get(7)?;
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
@@ -1415,10 +1435,10 @@ pub fn execute_read(
         "list_policies" => {
             let mut stmt = conn.prepare(
                 "SELECT id, name, description, enabled, priority, subject_kind, subject_id, target_kind, target_id, target_class, scopes_json, deny_scopes_json, conditions_json
-                 FROM policies WHERE tenant_id=?1 ORDER BY priority, created_at",
+                 FROM policies WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY priority, created_at",
             )?;
             let items = stmt
-                .query_map([tenant], |r| {
+                .query_map([tenant_opt], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "name": r.get::<_, String>(1)?,
@@ -1487,9 +1507,9 @@ pub fn execute_read(
             let event_type = opt_str(args, "eventType");
             let mut stmt = conn.prepare(
                 "SELECT id, ts, category, event_type, actor_type, actor_user_id, agent_id, target_device_id, session_id, result, risk, detail_json
-                 FROM audit_events WHERE tenant_id=?1 ORDER BY seq DESC LIMIT 500",
+                 FROM audit_events WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY seq DESC LIMIT 500",
             )?;
-            let rows = stmt.query_map([tenant], |r| {
+            let rows = stmt.query_map([tenant_opt], |r| {
                 let detail: String = r.get(11)?;
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
@@ -1523,9 +1543,9 @@ pub fn execute_read(
         }
         "verify_audit" => {
             let mut stmt = conn.prepare(
-                "SELECT prev_hash, hash FROM audit_events WHERE tenant_id=?1 ORDER BY seq ASC LIMIT 5000",
+                "SELECT prev_hash, hash FROM audit_events WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY seq ASC LIMIT 5000",
             )?;
-            let rows = stmt.query_map([tenant], |r| {
+            let rows = stmt.query_map([tenant_opt], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?;
             let mut prev: Option<Vec<u8>> = None;
@@ -1565,10 +1585,10 @@ pub fn execute_read(
         "get_settings" => sanitized_tenant_settings(conn, tenant),
         "list_users" => {
             let mut stmt = conn.prepare(
-                "SELECT id, email, display_name, status, last_login_at, created_at FROM users WHERE tenant_id=?1 ORDER BY email LIMIT ?2",
+                "SELECT id, email, display_name, status, last_login_at, created_at FROM users WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY email LIMIT ?2",
             )?;
             let items = stmt
-                .query_map(params![tenant, limit], |r| {
+                .query_map(params![tenant_opt, limit], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "email": r.get::<_, String>(1)?,
@@ -1585,10 +1605,10 @@ pub fn execute_read(
             let mut stmt = conn.prepare(
                 "SELECT r.id, r.name, r.description, r.is_system,
                         COALESCE((SELECT GROUP_CONCAT(rp.permission, ',') FROM role_permissions rp WHERE rp.role_id=r.id), '')
-                 FROM roles r WHERE r.tenant_id=?1 ORDER BY r.name",
+                 FROM roles r WHERE (?1 IS NULL OR r.tenant_id=?1) ORDER BY r.name",
             )?;
             let items = stmt
-                .query_map([tenant], |r| {
+                .query_map([tenant_opt], |r| {
                     let perms: String = r.get(4)?;
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
@@ -2064,12 +2084,13 @@ pub fn apply_write(
                     display_name.clone()
                 }
             });
+            let short_code = crate::client_access::allocate_short_code(&conn)?;
             conn.execute(
                 "INSERT INTO devices(id, tenant_id, display_name, hostname, os, os_version, arch, client_version,
                     device_class, management_mode, status, group_id, owner_user_id, tags_json,
                     public_key_spki, audit_public_key, cert_serial, cert_fingerprint_sha256, cert_not_after,
-                    approved_by, approved_at, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'managed','active',NULL,NULL,'[]',?10,?11,?12,?13,?14,?15,?16,?16,?16)",
+                    approved_by, approved_at, created_at, updated_at, short_code)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'managed','active',NULL,NULL,'[]',?10,?11,?12,?13,?14,?15,?16,?16,?16,?17)",
                 params![
                     device_id,
                     tenant_id,
@@ -2086,7 +2107,8 @@ pub fn apply_write(
                     issued.fingerprint_sha256,
                     issued.not_after_ms,
                     user.user_id,
-                    now
+                    now,
+                    short_code
                 ],
             )?;
             conn.execute(

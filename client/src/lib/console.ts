@@ -159,7 +159,7 @@ export class ConsoleLink {
   private statusListeners = new Set<(s: ServerState) => void>();
   private onlineListeners = new Set<(code: number | string) => void>();
   /** 控制台协议版本：0 为 v10（控制码）；11 为 v11（设备 UUID） */
-  private protocol = 0;
+  protected protocol = 0;
   private deviceWatch?: DeviceWatch;
   private watchGeneration = 0;
   /** 到控制端服务的往返时间（毫秒，平滑后） */
@@ -214,6 +214,15 @@ export class ConsoleLink {
     const delay = Math.min(500 * 2 ** this.retries, RECONNECT_MAX_MS);
     this.retries++;
     this.retryTimer = setTimeout(() => void this.open(), delay);
+  }
+
+  /** 认证身份变化（例如网页客户端绑定/清除租户 token）后，立即按新身份重连。 */
+  reconnectNow() {
+    if (this.disposed) return;
+    clearTimeout(this.retryTimer);
+    this.retries = 0;
+    if (this.connected) this.post({ t: "close", reason: "identity changed" });
+    else void this.open();
   }
 
   private onClose() {

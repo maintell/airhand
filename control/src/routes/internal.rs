@@ -220,6 +220,17 @@ async fn authorize_session(
         Some((st, _)) if st != "active" => return Ok(deny("deny", "policy_denied", "controller device not active")),
         _ => {}
     }
+    // 新版客户端：设备证书 + 租户 token 绑定（跨租户可见性由角色决定）
+    if let Some(binding) = crate::client_access::binding_for(&conn, &b.controller_device_id)? {
+        if binding.role.is_controller() {
+            let principal = crate::client_access::token_principal_id(&conn, &binding.token_id)?;
+            if principal != b.controller_user_id {
+                return Ok(deny("deny", "policy_denied", "controller principal mismatch"));
+            }
+            return authorize_session_with_binding(&state, &conn, &binding, &b, now);
+        }
+        return Ok(deny("deny", "policy_denied", "current role can't control devices"));
+    }
     // 用户状态
     let user_row: Option<(String, String)> = conn
         .query_row(
@@ -422,6 +433,99 @@ async fn authorize_session(
     })))
 }
 
+/// 租户 token 提权角色的跨租户连接授权：目标设备按有效租户/角色范围判断，GrantTicket 的租户写目标设备证书租户。
+fn authorize_session_with_binding(
+    state: &Arc<AppState>,
+    conn: &rusqlite::Connection,
+    binding: &crate::client_access::ClientBinding,
+    b: &AuthorizeSessionBody,
+    now: i64,
+) -> ApiResult<Json<Value>> {
+    let target: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT status, tenant_id, device_class FROM devices WHERE id=?1",
+            [&b.target_device_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((t_status, t_tenant, t_class)) = target else {
+        return Ok(deny("deny", "policy_denied", "target device not found"));
+    };
+    let allowed = t_status == "active"
+        && t_class == "host"
+        && crate::client_access::can_connect_target(conn, binding, &b.controller_device_id, &b.target_device_id)?;
+    if !allowed {
+        let _ = audit::record_system_event(
+            conn,
+            &t_tenant,
+            "connection",
+            "connection.session_denied",
+            "device",
+            Some(&b.controller_user_id),
+            Some(&b.controller_device_id),
+            Some(&b.target_device_id),
+            Some(b.session_id as i64),
+            Some("session.authorize"),
+            Some(&b.target_device_id),
+            "denied",
+            "medium",
+            json!({"reasonCode": "policy_denied", "role": binding.role.as_str()}),
+        );
+        return Ok(deny("deny", "policy_denied", "target device is not in this role scope"));
+    }
+    let settings = tenant_settings(conn, &t_tenant);
+    let connect_deadline_secs = setting_i64(&settings, "grantConnectDeadlineSeconds", 60).clamp(5, 600);
+    let default_minutes = setting_i64(&settings, "grantDefaultSessionMinutes", 480).clamp(1, 720);
+    let max_minutes = setting_i64(&settings, "grantMaxSessionMinutes", 720).clamp(1, 720);
+    let session_minutes = default_minutes.min(max_minutes);
+    let connect_deadline = now + connect_deadline_secs * 1000;
+    let expires_at = now + session_minutes * 60 * 1000;
+    let issued = issue_session_grant(
+        conn,
+        &state.pki,
+        GrantParams {
+            tenant_id: &t_tenant,
+            session_id: b.session_id,
+            controller_device_id: &b.controller_device_id,
+            controller_user_id: &b.controller_user_id,
+            target_device_id: &b.target_device_id,
+            scopes: airhand_proto::access::ALL_SCOPES,
+            force_relay: true,
+            host_consent_required: false,
+            issued_at_ms: now,
+            connect_deadline_ms: connect_deadline,
+            expires_at_ms: expires_at,
+            approval_id: None,
+        },
+    )?;
+    let _ = audit::record_system_event(
+        conn,
+        &t_tenant,
+        "connection",
+        "connection.session_authorized",
+        "device",
+        Some(&b.controller_user_id),
+        Some(&b.controller_device_id),
+        Some(&b.target_device_id),
+        Some(b.session_id as i64),
+        Some("session.authorize"),
+        Some(&issued.grant_id),
+        "success",
+        "low",
+        json!({"scopes": bits_to_names(airhand_proto::access::ALL_SCOPES), "forceRelay": true, "role": binding.role.as_str()}),
+    );
+    Ok(Json(json!({
+        "decision": "allow",
+        "grantId": issued.grant_id,
+        "scopes": bits_to_names(airhand_proto::access::ALL_SCOPES),
+        "grantTicket": issued.ticket_b64,
+        "forceRelay": true,
+        "hostConsentRequired": false,
+        "connectDeadlineAt": rfc3339(connect_deadline),
+        "expiresAt": rfc3339(expires_at)
+    })))
+}
+
 // ───────────────────────────── 动作许可 ─────────────────────────────
 
 #[derive(Deserialize)]
@@ -601,6 +705,23 @@ async fn authorize_presence(
 ) -> ApiResult<Json<Value>> {
     let b = parse_json(payload)?;
     let conn = state.db.lock();
+    if let Some(binding) = crate::client_access::binding_for(&conn, &b.controller_device_id)? {
+        let mut allowed = Vec::new();
+        let principal = crate::client_access::token_principal_id(&conn, &binding.token_id)?;
+        if binding.role.is_controller() && principal == b.controller_user_id {
+            for id in &b.device_ids {
+                if crate::client_access::role_can_access(&conn, &binding, &b.controller_device_id, id)? {
+                    let class: Option<String> = conn
+                        .query_row("SELECT device_class FROM devices WHERE id=?1 AND status='active'", [id], |r| r.get(0))
+                        .optional()?;
+                    if class.as_deref() == Some("host") {
+                        allowed.push(id.clone());
+                    }
+                }
+            }
+        }
+        return Ok(Json(json!({"allowedDeviceIds": allowed})));
+    }
     let role_ids: Vec<String> = conn
         .prepare("SELECT role_id FROM user_roles WHERE user_id=?1")?
         .query_map([&b.controller_user_id], |r| r.get(0))?

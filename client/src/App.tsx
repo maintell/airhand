@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
+import { AssistantView } from "./components/AssistantView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectPendingOverlay } from "./components/ConnectPendingOverlay";
 import { GridView } from "./components/GridView";
@@ -166,7 +167,9 @@ function Main() {
       <WallpaperProvider visible={!active && !immersive}>
         {!immersive && <TitleBar />}
         <main className="main">
-          {view === "settings" ? (
+          {view === "assistant" ? (
+            <AssistantView />
+          ) : view === "settings" ? (
             <SettingsView />
           ) : view === "grid" && sessions.some(isDesktop) ? (
             <GridView />

@@ -18,6 +18,7 @@ import { Groups } from './pages/Groups'
 import { Enrollments } from './pages/Enrollments'
 import { Users } from './pages/Users'
 import { Roles } from './pages/Roles'
+import { Tokens } from './pages/Tokens'
 import { Policies } from './pages/Policies'
 import { Sessions } from './pages/Sessions'
 import { Approvals } from './pages/Approvals'
@@ -45,6 +46,7 @@ const NAV: NavDef[] = [
   { key: 'approvals', label: '审批', perm: 'approvals.read', section: '访问控制' },
   { key: 'users', label: '用户', perm: 'users.read', section: '身份' },
   { key: 'roles', label: '角色', perm: 'roles.read', section: '身份' },
+  { key: 'tokens', label: '租户令牌', perm: 'tokens.read', section: '身份' },
   { key: 'audit', label: '审计', perm: 'audit.read', section: '系统' },
   { key: 'relays', label: '中继', perm: 'relays.read', section: '系统' },
   { key: 'agent', label: 'Agent', perm: 'agent.use', section: '智能' },
@@ -192,6 +194,8 @@ function Page({ me, page, navigate }: { me: Me; page: string; navigate: (key: st
       return <Users me={me} />
     case 'roles':
       return <Roles me={me} />
+    case 'tokens':
+      return <Tokens me={me} />
     case 'policies':
       return <Policies me={me} />
     case 'sessions':

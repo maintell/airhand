@@ -30,6 +30,9 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 pub fn run(args: &[String]) -> i32 {
     super::init_debug_logging();
+    // 服务里的被控端以 SYSTEM 身份运行：设备私钥/审计种子/租户 token 必须按本机范围加密，
+    // 登录用户的托盘进程才能解开并读取（自动接入、树形列表、数据面连接都依赖它）。
+    crate::config::set_device_secret_machine_scope(true);
     crate::enable_dpi_awareness();
     // 双显卡电脑上桌面复制要找对显卡：在用到 DXGI 之前
     crate::host::capture::ignore_gpu_preference();
@@ -102,12 +105,13 @@ async fn hosting() -> i32 {
     };
     // 剪贴板里的文件交给托盘（见 super::clip）
     tauri::async_runtime::spawn(super::clip::serve());
-    // 没有托盘登录时也要保证设备证书在到期前续期（mTLS 只需要设备证书本身）
+    // 没有托盘登录时（锁屏/登录界面）也要自动接入、验证租户 token、上报状态并保证证书续期
     tauri::async_runtime::spawn_blocking(|| {
-        std::thread::sleep(Duration::from_secs(30));
+        std::thread::sleep(Duration::from_secs(5));
         loop {
+            crate::device::sync_connection();
             crate::device::maybe_renew_certificate();
-            std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+            std::thread::sleep(Duration::from_secs(30));
         }
     });
     listener.serve(hub, agent).await;

@@ -643,9 +643,55 @@ pub fn device_json(conn: &rusqlite::Connection, row: &rusqlite::Row<'_>) -> rusq
                 .ok()
                 .flatten()
         });
+    // 生效角色/租户/身份/备注：有效 token 绑定优先，其次设备自身字段
+    let binding: Option<(String, String, String, String, String)> = conn
+        .query_row(
+            "SELECT t.role, t.tenant_id, tn.name, COALESCE(t.identity,''), COALESCE(t.remark,'')
+             FROM device_token_bindings b JOIN api_tokens t ON t.id=b.token_id
+             JOIN tenants tn ON tn.id=t.tenant_id
+             WHERE b.device_id=?1 AND t.revoked_at IS NULL
+               AND (t.expires_at IS NULL OR t.expires_at > ?2)",
+            params![id, now_ms()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let device_tenant: String = row.get("tenant_id")?;
+    let device_identity: String = row.get::<_, Option<String>>("identity")?.unwrap_or_default();
+    let device_remark: String = row.get::<_, Option<String>>("remark")?.unwrap_or_default();
+    let (role, role_label, tenant_id, tenant_name, identity, remark) = match binding {
+        Some((role, tenant_id, tenant_name, b_identity, b_remark)) => {
+            let parsed = crate::client_access::ClientRole::parse(&role)
+                .unwrap_or(crate::client_access::ClientRole::GuestUser);
+            (
+                parsed.as_str().to_string(),
+                parsed.label().to_string(),
+                tenant_id,
+                tenant_name,
+                if b_identity.trim().is_empty() { device_identity } else { b_identity },
+                if b_remark.trim().is_empty() { device_remark } else { b_remark },
+            )
+        }
+        None => {
+            let tn: Option<String> = conn
+                .query_row("SELECT name FROM tenants WHERE id=?1", [&device_tenant], |r| r.get(0))
+                .optional()?;
+            (
+                "guest_user".to_string(),
+                "GuestUser".to_string(),
+                device_tenant,
+                tn.unwrap_or_else(|| "未分配".into()),
+                device_identity,
+                device_remark,
+            )
+        }
+    };
     Ok(json!({
         "id": id,
-        "tenantId": row.get::<_, String>("tenant_id")?,
+        "shortCode": row.get::<_, Option<String>>("short_code")?,
+        "tenantId": tenant_id,
+        "tenantName": tenant_name,
+        "role": role,
+        "roleLabel": role_label,
         "displayName": row.get::<_, String>("display_name")?,
         "hostname": row.get::<_, String>("hostname")?,
         "os": row.get::<_, String>("os")?,
@@ -658,6 +704,10 @@ pub fn device_json(conn: &rusqlite::Connection, row: &rusqlite::Row<'_>) -> rusq
         "groupId": row.get::<_, Option<String>>("group_id")?,
         "groupName": group_name,
         "ownerUserId": row.get::<_, Option<String>>("owner_user_id")?,
+        "identity": identity,
+        "remark": remark,
+        "windowsBuild": row.get::<_, Option<String>>("windows_build")?.unwrap_or_default(),
+        "network": serde_json::from_str::<Value>(&row.get::<_, Option<String>>("network_json")?.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
         "tags": tags,
         "certSerial": row.get::<_, Option<String>>("cert_serial")?,
         "certFingerprint": row.get::<_, Option<String>>("cert_fingerprint_sha256")?,
@@ -671,6 +721,37 @@ pub fn device_json(conn: &rusqlite::Connection, row: &rusqlite::Row<'_>) -> rusq
     }))
 }
 
+/// 管理端能否访问该设备：本租户证书设备，或绑定了本租户有效 token 的设备；
+/// 超级管理员（`*`）可查看/管理全部设备。
+fn admin_device_visible(
+    conn: &rusqlite::Connection,
+    user: &crate::auth::AuthUser,
+    device_id: &str,
+) -> rusqlite::Result<bool> {
+    if user.has_permission("*") {
+        return Ok(true);
+    }
+    let own: Option<String> = conn
+        .query_row("SELECT tenant_id FROM devices WHERE id=?1", [device_id], |r| r.get(0))
+        .optional()?;
+    let Some(own) = own else {
+        return Ok(false);
+    };
+    if own == user.tenant_id {
+        return Ok(true);
+    }
+    let bound: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM device_token_bindings b JOIN api_tokens t ON t.id=b.token_id
+             WHERE b.device_id=?1 AND t.tenant_id=?2 AND t.revoked_at IS NULL
+               AND (t.expires_at IS NULL OR t.expires_at > ?3)",
+            params![device_id, user.tenant_id, now_ms()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(bound.is_some())
+}
+
 async fn list_devices(
     State(state): State<Arc<AppState>>,
     AdminAuth(user): AdminAuth,
@@ -678,9 +759,16 @@ async fn list_devices(
 ) -> ApiResult<Json<Value>> {
     user.require("devices.read")?;
     let conn = state.db.lock();
-    let mut stmt = conn.prepare("SELECT * FROM devices WHERE tenant_id=?1 ORDER BY created_at DESC, id")?;
+    let all = if user.has_permission("*") { 1 } else { 0 };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT d.* FROM devices d
+         LEFT JOIN device_token_bindings b ON b.device_id=d.id
+         LEFT JOIN api_tokens t ON t.id=b.token_id AND t.revoked_at IS NULL
+         WHERE ?2 = 1 OR d.tenant_id=?1 OR t.tenant_id=?1
+         ORDER BY d.created_at DESC, d.id",
+    )?;
     let mut items = Vec::new();
-    for row in stmt.query_map([&user.tenant_id], |r| device_json(&conn, r))? {
+    for row in stmt.query_map(params![user.tenant_id, all], |r| device_json(&conn, r))? {
         let item = row?;
         if let Some(v) = q.get("status")
             && item["status"] != v.as_str()
@@ -710,10 +798,13 @@ async fn list_devices(
         if let Some(v) = q.get("q") {
             let t = v.to_lowercase();
             let hay = format!(
-                "{} {} {}",
+                "{} {} {} {} {} {}",
                 item["displayName"].as_str().unwrap_or(""),
                 item["hostname"].as_str().unwrap_or(""),
-                item["os"].as_str().unwrap_or("")
+                item["os"].as_str().unwrap_or(""),
+                item["shortCode"].as_str().unwrap_or(""),
+                item["identity"].as_str().unwrap_or(""),
+                item["remark"].as_str().unwrap_or("")
             )
             .to_lowercase();
             if !hay.contains(&t) {
@@ -732,12 +823,11 @@ async fn get_device(
 ) -> ApiResult<Json<Value>> {
     user.require("devices.read")?;
     let conn = state.db.lock();
+    if !admin_device_visible(&conn, &user, &id)? {
+        return Err(ApiError::not_found("device not found"));
+    }
     let row = conn
-        .query_row(
-            "SELECT * FROM devices WHERE id=?1 AND tenant_id=?2",
-            params![id, user.tenant_id],
-            |r| device_json(&conn, r),
-        )
+        .query_row("SELECT * FROM devices WHERE id=?1", [&id], |r| device_json(&conn, r))
         .optional()?
         .ok_or_else(|| ApiError::not_found("device not found"))?;
     Ok(Json(row))
@@ -747,6 +837,8 @@ async fn get_device(
 #[serde(rename_all = "camelCase")]
 struct PatchDeviceBody {
     display_name: Option<String>,
+    identity: Option<String>,
+    remark: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     group_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
@@ -764,14 +856,17 @@ async fn patch_device(
     user.require("devices.write")?;
     let body = parse_json(payload).unwrap_or_default();
     let conn = state.db.lock();
-    let existing: Option<(String, Option<String>, Option<String>, String, String)> = conn
+    if !admin_device_visible(&conn, &user, &id)? {
+        return Err(ApiError::not_found("device not found"));
+    }
+    let existing: Option<(String, Option<String>, Option<String>, String, String, String, String)> = conn
         .query_row(
-            "SELECT display_name, group_id, owner_user_id, tags_json, management_mode FROM devices WHERE id=?1 AND tenant_id=?2",
-            params![id, user.tenant_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            "SELECT display_name, group_id, owner_user_id, tags_json, management_mode, COALESCE(identity,''), COALESCE(remark,'') FROM devices WHERE id=?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()?;
-    let Some((name, group_id, owner_id, tags_json, mode)) = existing else {
+    let Some((name, group_id, owner_id, tags_json, mode, identity, remark)) = existing else {
         return Err(ApiError::not_found("device not found"));
     };
     let new_name = body.display_name.unwrap_or(name);
@@ -782,6 +877,8 @@ async fn patch_device(
         None => tags_json,
     };
     let new_mode = body.management_mode.unwrap_or(mode);
+    let new_identity = body.identity.unwrap_or(identity);
+    let new_remark = body.remark.unwrap_or(remark);
     if !matches!(new_mode.as_str(), "managed" | "byod") {
         return Err(ApiError::validation("invalid managementMode"));
     }
@@ -810,9 +907,9 @@ async fn patch_device(
         }
     }
     conn.execute(
-        "UPDATE devices SET display_name=?1, group_id=?2, owner_user_id=?3, tags_json=?4, management_mode=?5, updated_at=?6
-         WHERE id=?7 AND tenant_id=?8",
-        params![new_name.trim(), new_group, new_owner, new_tags, new_mode, now_ms(), id, user.tenant_id],
+        "UPDATE devices SET display_name=?1, group_id=?2, owner_user_id=?3, tags_json=?4, management_mode=?5, identity=?6, remark=?7, updated_at=?8
+         WHERE id=?9",
+        params![new_name.trim(), new_group, new_owner, new_tags, new_mode, new_identity.trim(), new_remark.trim(), now_ms(), id],
     )?;
     record_admin_audit(&conn, &user, "admin.device_updated", Some(&id), "success", json!({}))?;
     let row = conn.query_row("SELECT * FROM devices WHERE id=?1", [&id], |r| device_json(&conn, r))?;
@@ -832,12 +929,11 @@ fn set_device_status(
     reason: Option<&str>,
     action: &str,
 ) -> ApiResult<()> {
+    if !admin_device_visible(conn, actor, id)? {
+        return Err(ApiError::not_found("device not found"));
+    }
     let existing: Option<String> = conn
-        .query_row(
-            "SELECT status FROM devices WHERE id=?1 AND tenant_id=?2",
-            params![id, actor.tenant_id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT status FROM devices WHERE id=?1", [id], |r| r.get(0))
         .optional()?;
     let Some(old) = existing else {
         return Err(ApiError::not_found("device not found"));
@@ -850,6 +946,9 @@ fn set_device_status(
         params![status, now_ms(), id],
     )?;
     if status == "revoked" {
+        // 吊销回收 6 位 ID（重新分配时不再占用）；长期离线不回收
+        conn.execute("UPDATE devices SET short_code=NULL WHERE id=?1", [id])?;
+        let _ = crate::client_access::clear_device_token(conn, id);
         conn.execute(
             "UPDATE device_certificates SET status='revoked', revoked_at=?1, revocation_reason=?2
              WHERE device_id=?3 AND status='valid'",
@@ -903,12 +1002,11 @@ async fn resume_device(
 ) -> ApiResult<Json<Value>> {
     user.require("devices.revoke")?;
     let conn = state.db.lock();
+    if !admin_device_visible(&conn, &user, &id)? {
+        return Err(ApiError::not_found("device not found"));
+    }
     let status: Option<String> = conn
-        .query_row(
-            "SELECT status FROM devices WHERE id=?1 AND tenant_id=?2",
-            params![id, user.tenant_id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT status FROM devices WHERE id=?1", [&id], |r| r.get(0))
         .optional()?;
     let Some(status) = status else {
         return Err(ApiError::not_found("device not found"));
@@ -970,14 +1068,7 @@ async fn device_sessions(
 ) -> ApiResult<Json<Value>> {
     user.require("sessions.read")?;
     let conn = state.db.lock();
-    let exists: Option<String> = conn
-        .query_row(
-            "SELECT id FROM devices WHERE id=?1 AND tenant_id=?2",
-            params![id, user.tenant_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if exists.is_none() {
+    if !admin_device_visible(&conn, &user, &id)? {
         return Err(ApiError::not_found("device not found"));
     }
     let mut stmt = conn.prepare(
@@ -997,14 +1088,7 @@ async fn disconnect_device_sessions(
 ) -> ApiResult<Json<Value>> {
     user.require("sessions.disconnect")?;
     let conn = state.db.lock();
-    let exists: Option<String> = conn
-        .query_row(
-            "SELECT id FROM devices WHERE id=?1 AND tenant_id=?2",
-            params![id, user.tenant_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if exists.is_none() {
+    if !admin_device_visible(&conn, &user, &id)? {
         return Err(ApiError::not_found("device not found"));
     }
     let mut stmt = conn.prepare(
@@ -1080,32 +1164,32 @@ async fn bulk_devices(
                             return Err(ApiError::validation("unknown device group"));
                         }
                     }
-                    let changed = conn.execute(
-                        "UPDATE devices SET group_id=?1, updated_at=?2 WHERE id=?3 AND tenant_id=?4",
-                        params![body.group_id, now_ms(), id, user.tenant_id],
-                    )?;
-                    if changed == 0 {
+                    if !admin_device_visible(&conn, &user, id)? {
                         return Err(ApiError::not_found("device not found"));
                     }
+                    conn.execute(
+                        "UPDATE devices SET group_id=?1, updated_at=?2 WHERE id=?3",
+                        params![body.group_id, now_ms(), id],
+                    )?;
                 }
                 "set_tags" => {
-                    let tags = serde_json::to_string(&body.tags.clone().unwrap_or_default())?;
-                    let changed = conn.execute(
-                        "UPDATE devices SET tags_json=?1, updated_at=?2 WHERE id=?3 AND tenant_id=?4",
-                        params![tags, now_ms(), id, user.tenant_id],
-                    )?;
-                    if changed == 0 {
+                    if !admin_device_visible(&conn, &user, id)? {
                         return Err(ApiError::not_found("device not found"));
                     }
+                    let tags = serde_json::to_string(&body.tags.clone().unwrap_or_default())?;
+                    conn.execute(
+                        "UPDATE devices SET tags_json=?1, updated_at=?2 WHERE id=?3",
+                        params![tags, now_ms(), id],
+                    )?;
                 }
                 "set_owner" => {
-                    let changed = conn.execute(
-                        "UPDATE devices SET owner_user_id=?1, updated_at=?2 WHERE id=?3 AND tenant_id=?4",
-                        params![body.owner_user_id, now_ms(), id, user.tenant_id],
-                    )?;
-                    if changed == 0 {
+                    if !admin_device_visible(&conn, &user, id)? {
                         return Err(ApiError::not_found("device not found"));
                     }
+                    conn.execute(
+                        "UPDATE devices SET owner_user_id=?1, updated_at=?2 WHERE id=?3",
+                        params![body.owner_user_id, now_ms(), id],
+                    )?;
                 }
                 "suspend" => {
                     set_device_status(&conn, &user, id, "suspended", body.reason.as_deref(), "admin.device_suspended")?;

@@ -7,9 +7,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window";
 import type {
+  AgentConfig,
+  AgentConversation,
+  AgentConversationDetail,
   Backend,
   DeviceApi,
   DeviceStatus,
+  DeviceTree,
   HostState,
   LocalHost,
   McpApi,
@@ -128,6 +132,28 @@ class DesktopConsole extends ConsoleLink implements Backend {
     logout: () => invoke<DeviceStatus>("device_logout"),
     refresh: () => invoke<DeviceStatus>("device_refresh"),
     onChanged: (cb) => unlistenLater(listen<DeviceStatus>("device-changed", (e) => cb(e.payload))),
+    setToken: (token) => invoke<DeviceStatus>("device_set_token", { token }),
+    clearToken: () => invoke<DeviceStatus>("device_clear_token"),
+    tree: (query) => invoke<DeviceTree>("client_tree", { query: query ?? null }),
+    agentConfig: () => invoke<AgentConfig>("agent_config"),
+    agentConversations: () => invoke<{ items: AgentConversation[] }>("agent_conversations"),
+    agentCreateConversation: (title) => invoke<AgentConversation>("agent_create_conversation", { title: title ?? null }),
+    agentConversation: (id) => invoke<AgentConversationDetail>("agent_conversation", { id }),
+    agentDeleteConversation: (id) => invoke<void>("agent_delete_conversation", { id }),
+    agentSend: async (id, content, onEvent) => {
+      const un = await listen<{ conversationId: string; event: { type?: string; text?: string; message?: string } }>(
+        "agent-stream",
+        (e) => {
+          if (e.payload.conversationId === id) onEvent(e.payload.event);
+        },
+      );
+      try {
+        await invoke<void>("agent_send", { conversationId: id, content });
+      } finally {
+        un();
+      }
+    },
+    agentAction: (id, kind) => invoke<void>("agent_confirm_action", { id, kind }),
   };
 
   constructor() {

@@ -387,6 +387,7 @@ pub fn start() -> Result<()> {
 }
 
 /// 托盘退出：不能把“已经请求停止”当成“已经停止”。失败时保留托盘和管道，用户还能断开连接、重试。
+#[allow(dead_code)]
 pub fn quit(on_stopped: impl FnOnce() + Send + 'static) {
     if QUITTING.swap(true, Ordering::AcqRel) {
         return;
@@ -476,6 +477,127 @@ pub fn apply_autostart(on: bool) -> Result<()> {
     }
     .context("ChangeServiceConfig")?;
     set_run_key(on)
+}
+
+/// 读取服务的启动类型（自动 / 手动）
+fn service_start_type(svc: &Sc) -> Option<SERVICE_START_TYPE> {
+    unsafe {
+        let mut needed = 0u32;
+        match QueryServiceConfigW(svc.0, None, 0, &mut needed) {
+            Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+            _ => return None,
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+        if QueryServiceConfigW(svc.0, Some(cfg), (buf.len() * 8) as u32, &mut needed).is_err() {
+            return None;
+        }
+        Some((*cfg).dwStartType)
+    }
+}
+
+/// 注册表里某个值是否存在（Run 项、任务管理器启动禁用记录）
+fn registry_value_present(root: winreg::HKEY, path: &str, name: &str) -> bool {
+    winreg::RegKey::predef(root)
+        .open_subkey(path)
+        .and_then(|k| k.get_raw_value(name))
+        .is_ok()
+}
+
+/// 主动检查并修复开机自启动与后台服务状态；结果随客户端上报送到控制面。
+/// 配置要求自动启动（默认开启）时：服务启动类型恢复为自动、补回登录 Run 项、清除任务管理器的禁用记录，
+/// 服务意外停止时尝试重新启动。第三方系统/用户可在安装后关闭 config.toml 的 autostart 显式停用。
+pub fn autostart_report() -> serde_json::Value {
+    use serde_json::json;
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER as WIN_HKCU;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE as REG_HKLM};
+    let wanted = crate::config::settings().autostart;
+    let checked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let service_here = installed_here();
+    let user_here = !service_here && user::installed_here();
+    let mut service_startup = "missing".to_string();
+    let mut service_running = false;
+    let mut run_key = false;
+    let mut startup_disabled = false;
+    let mut repaired = false;
+    let mut error: Option<String> = None;
+
+    let read_service = |startup: &mut String, running: &mut bool| {
+        match open_service(SERVICE_QUERY_CONFIG) {
+            Ok(Some(svc)) => {
+                *startup = match service_start_type(&svc) {
+                    Some(t) if t == SERVICE_AUTO_START => "auto",
+                    Some(_) => "manual",
+                    None => "unknown",
+                }
+                .to_string();
+            }
+            _ => *startup = "missing".to_string(),
+        }
+        *running = matches!(state(), State::Running | State::Starting);
+    };
+
+    if service_here {
+        read_service(&mut service_startup, &mut service_running);
+        run_key = registry_value_present(REG_HKLM, RUN_KEY, SERVICE_NAME);
+        startup_disabled = registry_value_present(REG_HKLM, STARTUP_APPROVED_KEY, SERVICE_NAME);
+        if wanted {
+            if service_startup != "auto" || !run_key {
+                match apply_autostart(true).and_then(|()| forget_startup_disabled(HKEY_LOCAL_MACHINE)) {
+                    Ok(()) => repaired = true,
+                    Err(e) => error = Some(format!("{e:#}")),
+                }
+            } else if startup_disabled {
+                match forget_startup_disabled(HKEY_LOCAL_MACHINE) {
+                    Ok(()) => repaired = true,
+                    Err(e) => error = Some(format!("{e:#}")),
+                }
+            }
+            if !service_running {
+                match start() {
+                    Ok(()) => repaired = true,
+                    Err(e) => {
+                        if error.is_none() {
+                            error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+            }
+        }
+        // 修复后再读一次，上报实际生效的状态
+        read_service(&mut service_startup, &mut service_running);
+        run_key = registry_value_present(REG_HKLM, RUN_KEY, SERVICE_NAME);
+        startup_disabled = registry_value_present(REG_HKLM, STARTUP_APPROVED_KEY, SERVICE_NAME);
+    } else if user_here {
+        run_key = registry_value_present(HKEY_CURRENT_USER, RUN_KEY, SERVICE_NAME);
+        startup_disabled =
+            registry_value_present(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, SERVICE_NAME);
+        if wanted && (!run_key || startup_disabled) {
+            match user::apply_autostart(true).and_then(|()| forget_startup_disabled(WIN_HKCU)) {
+                Ok(()) => repaired = true,
+                Err(e) => error = Some(format!("{e:#}")),
+            }
+            run_key = registry_value_present(HKEY_CURRENT_USER, RUN_KEY, SERVICE_NAME);
+            startup_disabled =
+                registry_value_present(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, SERVICE_NAME);
+        }
+    }
+
+    json!({
+        "enabled": wanted,
+        "installed": service_here || user_here,
+        "serviceInstalled": service_here,
+        "serviceStartup": service_startup,
+        "serviceRunning": service_running,
+        "runKey": run_key,
+        "startupDisabled": startup_disabled,
+        "repaired": repaired,
+        "error": error,
+        "checkedAtMs": checked_at,
+    })
 }
 
 /// 用户在托盘菜单里切换开机自动启动（经命名管道交给服务里的被控端）：同 [`apply_autostart`]，打开时还删掉任务管理器里

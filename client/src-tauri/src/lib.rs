@@ -787,13 +787,13 @@ fn set_autostart(app: &AppHandle, on: bool) {
     }
 }
 
-/// 退出 Airhand。Windows 安装版：被控端也停止（和直接运行时一样，退出后本机不能再被控制）
+/// 退出托盘。Windows 为所有用户安装时，被控端在系统服务里继续运行，只退出托盘进程；
+/// 仅为当前用户安装/直接运行时，被控端在本进程里，退出后停止。
 fn quit(app: &AppHandle) {
     let state = app.state::<AppState>();
     #[cfg(windows)]
     if state.service_mode {
-        let app = app.clone();
-        winsvc::quit(move || app.exit(0));
+        app.exit(0);
         return;
     }
     let mut sv = state.services.lock().unwrap();
@@ -1332,6 +1332,16 @@ pub fn run() {
             device::device_login,
             device::device_logout,
             device::device_refresh,
+            device::device_set_token,
+            device::device_clear_token,
+            device::client_tree,
+            device::agent_config,
+            device::agent_conversations,
+            device::agent_create_conversation,
+            device::agent_conversation,
+            device::agent_delete_conversation,
+            device::agent_confirm_action,
+            device::agent_send,
             set_language,
             set_theme,
             wallpaper::wallpaper_load,
@@ -1373,6 +1383,11 @@ pub fn run() {
             if tray::available() {
                 tray::create(&handle)?;
             }
+            // Windows：启动时主动检查并修复自启动与后台服务状态（服务里的被控端每 30 秒也会检查）
+            #[cfg(windows)]
+            std::thread::spawn(|| {
+                let _ = winsvc::autostart_report();
+            });
             #[cfg(target_os = "linux")]
             exit_on_signals(handle.clone());
             // Windows：安装包升级、卸载这一份 Airhand 时让托盘退出（见 winsvc::watch_quit）
@@ -1515,10 +1530,21 @@ pub fn run() {
                 sv.host = None;
                 sv.controller = None;
             }
-            // 还有远程控制就当它结束了：先锁屏（见 host::ending），
-            // 再让虚拟显示器恢复原样（被控端在本进程里运行时；没用过它就什么也不做）
-            host::ending::shutdown();
-            host::virtual_display::shutdown();
+            // 服务模式（Windows 为所有用户安装）：托盘进程退出不影响服务里的被控端，
+            // 不能在这里做锁屏/虚拟显示器恢复等善后，否则会打断服务中正在进行的远程控制。
+            if !state.service_mode {
+                // 还有远程控制就当它结束了：先锁屏（见 host::ending），
+                // 再让虚拟显示器恢复原样（被控端在本进程里运行时；没用过它就什么也不做）
+                host::ending::shutdown();
+                host::virtual_display::shutdown();
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Err(e) = host::mic::shutdown() {
+                    warn!("stopping the virtual microphone: {e}");
+                }
+                // Linux：对方复制的文件所在的 FUSE 文件系统。挂载在静态变量里，退出时不会自己卸
+                #[cfg(target_os = "linux")]
+                clipfiles::linux::shutdown();
+            }
             popout::close_all(app);
             if let Some(w) = app.get_webview_window(CONSOLE) {
                 let _ = w.destroy();
@@ -1531,13 +1557,6 @@ pub fn run() {
             if let Err(e) = clipfiles::macos::shutdown() {
                 warn!("cleaning up received files: {e}");
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if let Err(e) = host::mic::shutdown() {
-                warn!("stopping the virtual microphone: {e}");
-            }
-            // Linux：对方复制的文件所在的 FUSE 文件系统。挂载在静态变量里，退出时不会自己卸
-            #[cfg(target_os = "linux")]
-            clipfiles::linux::shutdown();
             // Linux：托盘图标、GStreamer 缓存所在的目录（内存盘 XDG_RUNTIME_DIR 里），退出时删掉
             #[cfg(target_os = "linux")]
             ephemeral::remove_with_retry(&ephemeral::process_dir(), Duration::from_secs(1));

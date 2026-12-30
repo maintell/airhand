@@ -80,6 +80,13 @@ async fn main() -> Result<()> {
             "../client/dist".into()
         }
     }));
+    // 容器/服务部署：配置了 AIRHAND_CONTROL_URL + AIRHAND_CONTROL_CA 且还没有 device.json 时，
+    // 自动以 GuestUser 注册（web 设备），之后按客户端同一套身份/token/树形列表/AI Agent 方式运行。
+    if !v11::is_v11(&data_dir)
+        && let Err(e) = enroll::ensure_from_env(&data_dir).await
+    {
+        warn!("automatic web client enrollment failed: {e:#}");
+    }
     if v11::is_v11(&data_dir) {
         return v11::run(v11::V11Options {
             data_dir,

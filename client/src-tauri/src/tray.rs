@@ -234,7 +234,16 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
             tr!("卸载 Airhand…", "Uninstall Airhand…"),
         )?)?;
     }
-    menu.append(&item(app, "quit", tr!("退出 Airhand", "Quit Airhand"))?)?;
+    // Windows 为所有用户安装：退出托盘后服务继续提供远程控制，菜单文字写清楚
+    let quit_text = if st.service.is_some() {
+        tr!(
+            "退出托盘（后台继续提供远程控制）",
+            "Quit tray (remote control continues in background)"
+        )
+    } else {
+        tr!("退出 Airhand", "Quit Airhand")
+    };
+    menu.append(&item(app, "quit", quit_text)?)?;
     Ok(menu)
 }
 

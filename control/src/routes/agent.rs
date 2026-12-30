@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::parse_json;
 use crate::AppState;
 use crate::agent;
-use crate::auth::{AdminAuth, record_admin_audit};
+use crate::auth::{AdminAuth, AgentAuth, record_admin_audit};
 use crate::error::{ApiError, ApiResult};
 use crate::workbench;
 
@@ -50,7 +50,7 @@ fn require_agent_or_settings_read(user: &crate::auth::AuthUser) -> Result<(), Ap
     }
 }
 
-async fn get_config(State(state): State<Arc<AppState>>, AdminAuth(user): AdminAuth) -> ApiResult<Json<Value>> {
+async fn get_config(State(state): State<Arc<AppState>>, AgentAuth(user): AgentAuth) -> ApiResult<Json<Value>> {
     require_agent_or_settings_read(&user)?;
     let conn = state.db.lock();
     Ok(Json(agent::public_config(&conn, &user.tenant_id)))
@@ -92,7 +92,7 @@ async fn post_test(State(state): State<Arc<AppState>>, AdminAuth(user): AdminAut
     Ok(Json(result))
 }
 
-async fn get_summary(State(state): State<Arc<AppState>>, AdminAuth(user): AdminAuth) -> ApiResult<Json<Value>> {
+async fn get_summary(State(state): State<Arc<AppState>>, AgentAuth(user): AgentAuth) -> ApiResult<Json<Value>> {
     if !user.has_permission("agent.use") && !user.has_permission("audit.read") {
         return Err(ApiError::forbidden("missing permission agent.use"));
     }
@@ -102,7 +102,7 @@ async fn get_summary(State(state): State<Arc<AppState>>, AdminAuth(user): AdminA
 
 async fn list_conversations(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
 ) -> ApiResult<Json<Value>> {
     user.require("agent.use")?;
     let conn = state.db.lock();
@@ -117,7 +117,7 @@ struct CreateConversationBody {
 
 async fn create_conversation(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     payload: Result<Json<CreateConversationBody>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     user.require("agent.use")?;
@@ -129,7 +129,7 @@ async fn create_conversation(
 
 async fn get_conversation(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     user.require("agent.use")?;
@@ -144,7 +144,7 @@ struct RenameBody {
 
 async fn rename_conversation(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
     payload: Result<Json<RenameBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
@@ -156,7 +156,7 @@ async fn rename_conversation(
 
 async fn delete_conversation(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     user.require("agent.use")?;
@@ -172,7 +172,7 @@ struct MessageBody {
 
 async fn post_message(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
     payload: Result<Json<MessageBody>, JsonRejection>,
 ) -> ApiResult<Response> {
@@ -205,7 +205,7 @@ async fn post_message(
 
 async fn confirm_action(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     Ok(Json(agent::confirm_action(&state, &user, &id)?))
@@ -213,7 +213,7 @@ async fn confirm_action(
 
 async fn cancel_action(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     Ok(Json(agent::cancel_action(&state, &user, &id)?))
@@ -283,7 +283,7 @@ async fn create_workbench_task(
 
 async fn list_workbench_tasks(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
 ) -> ApiResult<Json<Value>> {
     user.require("agent.use")?;
     let conn = state.db.lock();
@@ -292,7 +292,7 @@ async fn list_workbench_tasks(
 
 async fn get_workbench_task(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     user.require("agent.use")?;
@@ -302,7 +302,7 @@ async fn get_workbench_task(
 
 async fn cancel_workbench_task(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     user.require("agent.use")?;
@@ -316,7 +316,7 @@ struct PauseBody {
 
 async fn pause_workbench_task(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
     payload: Result<Json<PauseBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
@@ -332,7 +332,7 @@ struct ConfirmBody {
 
 async fn confirm_workbench_task(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path(id): Path<String>,
     payload: Result<Json<ConfirmBody>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
@@ -343,7 +343,7 @@ async fn confirm_workbench_task(
 
 async fn get_workbench_artifact(
     State(state): State<Arc<AppState>>,
-    AdminAuth(user): AdminAuth,
+    AgentAuth(user): AgentAuth,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     user.require("agent.use")?;

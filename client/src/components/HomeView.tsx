@@ -285,30 +285,68 @@ function DeviceIdentity() {
     );
   }
   const id = device.deviceId ?? "";
+  const shortCode = device.shortCode ?? "";
+  const role = device.role ?? "guest_user";
+  const roleLabel = device.roleLabel ?? "GuestUser";
+  const canAgent = role === "service_user" || role === "system_admin";
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(id);
+      await navigator.clipboard.writeText(shortCode || id);
       setCopied(true);
     } catch {
       /* 剪贴板不可用时忽略 */
     }
   };
   return (
-    <div className="pairing-row">
-      <div className="code-label">
-        <span>{t("device.deviceId")}</span>
-        {device.controlPlaneName && (
-          <span className="field-hint ellipsis" title={device.controlPlaneName}>{device.controlPlaneName}</span>
-        )}
+    <>
+      <div className="pairing-row">
+        <div className="code-label">
+          <span>{t("device.shortCode")}</span>
+          <span className="field-hint">{roleLabel}</span>
+        </div>
+        <div className="pairing-actions">
+          <span className="mono" style={{ fontSize: 20, letterSpacing: 1 }}>{shortCode || "—"}</span>
+          <button type="button" className="icon-btn" title={t("common.copy")} aria-label={t("common.copy")}
+            onClick={() => void copy()}>
+            {copied ? <IconCheck size={20} /> : <IconCopy size={20} />}
+          </button>
+        </div>
       </div>
-      <div className="pairing-actions">
+      {(device.identity || device.remark || device.tenantName) && (
+        <div className="pairing-row">
+          <div className="code-label">
+            <span>{t("device.identity")}</span>
+            {device.tenantName && <span className="field-hint ellipsis">{device.tenantName}</span>}
+          </div>
+          <span className="mono" style={{ fontSize: 12, overflowWrap: "anywhere" }}>
+            {[device.identity, device.remark].filter(Boolean).join(" · ") || "—"}
+          </span>
+        </div>
+      )}
+      <div className="pairing-row">
+        <div className="code-label">
+          <span>{t("device.deviceId")}</span>
+          {device.controlPlaneName && (
+            <span className="field-hint ellipsis" title={device.controlPlaneName}>{device.controlPlaneName}</span>
+          )}
+        </div>
         <span className="mono" style={{ fontSize: 12, overflowWrap: "anywhere" }}>{id}</span>
-        <button type="button" className="icon-btn" title={t("common.copy")} aria-label={t("common.copy")}
-          onClick={() => void copy()}>
-          {copied ? <IconCheck size={20} /> : <IconCopy size={20} />}
-        </button>
       </div>
-    </div>
+      {(role === "guest_user" || role === "tenant_user") && (
+        <div className="alert" role="status">
+          <IconInfo size={16} />
+          <span className="alert-text">{t(role === "guest_user" ? "device.guestHint" : "device.tenantUserHint")}</span>
+          <button type="button" className="ghost-btn small" onClick={() => store.openSettings("device")}>
+            {t("device.openSettings")}
+          </button>
+        </div>
+      )}
+      {canAgent && (
+        <button type="button" className="ghost-btn small" onClick={() => store.setView("assistant")}>
+          {t("assistant.title")}
+        </button>
+      )}
+    </>
   );
 }
 

@@ -48,6 +48,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 arboard = { version = "3", features = ["image-data"], default-features = false }
 # 剪贴板位图的传输格式（无损 RGBA PNG）
 png = "0.18"
+# 网卡信息上报（客户端自动接入汇报本机 IP/网卡）
+if-addrs = "0.15"
 # 编码：OpenH264（屏幕内容模式），YUV 转换与缩放均使用 SIMD
 bytes = "1"
 openh264 = "0.9"

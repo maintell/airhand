@@ -11,6 +11,7 @@ const MIGRATION_0002: &str = include_str!("../migrations/0002_instance_settings.
 const MIGRATION_0003: &str = include_str!("../migrations/0003_agent.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_agent_workbench.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_workbench_modes.sql");
+const MIGRATION_0006: &str = include_str!("../migrations/0006_client_access.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -52,6 +53,21 @@ impl Db {
         ensure_column(&conn, "agent_tasks", "deadline_at", "INTEGER")?;
         ensure_column(&conn, "agent_tasks", "token_budget", "INTEGER NOT NULL DEFAULT 50000")?;
         ensure_column(&conn, "agent_tasks", "tokens_used", "INTEGER NOT NULL DEFAULT 0")?;
+        // 0006 客户端自动接入：6 位 ID / 上报字段 / token 绑定
+        ensure_column(&conn, "devices", "short_code", "TEXT")?;
+        ensure_column(&conn, "devices", "identity", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "devices", "remark", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "devices", "network_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&conn, "devices", "windows_build", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "api_tokens", "role", "TEXT NOT NULL DEFAULT 'tenant_user'")?;
+        ensure_column(&conn, "api_tokens", "identity", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "api_tokens", "remark", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "api_tokens", "tenant_ids_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&conn, "api_tokens", "token_prefix", "TEXT NOT NULL DEFAULT ''")?;
+        conn.execute_batch(MIGRATION_0006)
+            .context("applying schema migration 0006_client_access")?;
+        crate::client_access::ensure_guest_tenant(&conn)?;
+        crate::client_access::backfill_short_codes(&conn)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
         })
@@ -102,7 +118,7 @@ mod tests {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
             .unwrap()
@@ -135,6 +151,7 @@ mod tests {
             "agent_actions",
             "agent_tasks",
             "agent_task_steps",
+            "device_token_bindings",
         ] {
             assert!(tables.iter().any(|t| t == expected), "missing table {expected}");
         }

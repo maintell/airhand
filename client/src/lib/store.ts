@@ -403,7 +403,10 @@ export const store = {
   setView: (view: View) => {
     if (view === "settings") return store.openSettings();
     const isSession = state.sessions.some((s) => s.id === view);
-    set({ view: isSession || view === "grid" ? view : "home", immersive: isSession ? state.immersive : false });
+    set({
+      view: isSession || view === "grid" || view === "assistant" ? view : "home",
+      immersive: isSession ? state.immersive : false,
+    });
   },
   setImmersive: (immersive: boolean) => {
     set({ immersive });
