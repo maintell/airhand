@@ -47,6 +47,8 @@ export function DeviceList() {
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
   const search = useRef<HTMLInputElement>(null);
   const web = api.kind === "web";
+  const v11 = useStore((s) => s.app?.protocolVersion === 11);
+  const deviceStatus = useStore((s) => s.device);
   // 设备行始终对应远程桌面，不跟随控制码表单的连接方式。
   const desktops = new Map(sessions.filter(isDesktop)
     .filter((s) => s.server === relay.server && s.mode === "desktop").map((s) => [s.code, s]));
@@ -65,11 +67,13 @@ export function DeviceList() {
           <IconLayers size={22} />{t(web ? "devices.recent" : "devices.title")}
           {devices.length > 0 && <span className="count">{devices.length}</span>}
         </h2>
-        <button className="icon-btn" title={t("grid.add")} aria-label={t("grid.add")} disabled={busy}
-          onClick={() => {
-            resetDraft();
-            store.goHome();
-          }}><IconPlus size={24} /></button>
+        {!v11 && (
+          <button className="icon-btn" title={t("grid.add")} aria-label={t("grid.add")} disabled={busy}
+            onClick={() => {
+              resetDraft();
+              store.goHome();
+            }}><IconPlus size={24} /></button>
+        )}
       </header>
       {(devices.length > 0 || query) && (
         <search className="device-search">
@@ -95,7 +99,7 @@ export function DeviceList() {
         <ul className="device-grid" role="list">
           {shown.map((d) => (
             <DeviceItem key={`${d.server}/${d.code}`} device={d} online={presence.get(d.code)}
-              session={desktops.get(d.code)} disabled={disabled} videoReady={!!codec}
+              session={desktops.get(d.code)} disabled={disabled} videoReady={!!codec} v11={v11}
               onOpen={(mode) => {
                 if (mode === "terminal") void openTerminal(d.code);
                 else if (codec) void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode });
@@ -118,8 +122,13 @@ export function DeviceList() {
         <div className="devices-empty">
           <img src={devicesIllustration} width="252" height="158" alt="" />
           <div>
-            <h3>{t("devices.none")}</h3>
-            {saved && <p>{t("devices.empty")}</p>}
+            <h3>{t(v11
+              ? deviceStatus && !deviceStatus.enrolled ? "device.notEnrolled"
+                : deviceStatus && !deviceStatus.loggedIn ? "device.emptySignIn" : "devices.none"
+              : "devices.none")}</h3>
+            {v11
+              ? deviceStatus && !deviceStatus.enrolled && <p>{t("device.emptyNotEnrolled")}</p>
+              : saved && <p>{t("devices.empty")}</p>}
           </div>
         </div>
       )}
@@ -129,12 +138,13 @@ export function DeviceList() {
   );
 }
 
-function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onForget }: {
+function DeviceItem({ device, online, session, disabled, videoReady, v11, onOpen, onForget }: {
   device: SavedDevice;
   online?: boolean;
   session?: RemoteSession;
   disabled: boolean;
   videoReady: boolean;
+  v11: boolean;
   onOpen: (mode: Draft["mode"]) => void;
   onForget: () => void;
 }) {
@@ -168,7 +178,8 @@ function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onF
   const subtitle = [status, quality].filter(Boolean).join(" · ");
   const presenceLabel = !session && online !== undefined ? t(online ? "devices.online" : "devices.offline") : undefined;
   const detail = [
-    t("connect.desktop"), title, presenceLabel, device.name !== title && device.name, device.os, code !== title && code, subtitle,
+    t("connect.desktop"), title, presenceLabel, device.name !== title && device.name, device.os,
+    !v11 && code !== title && code, subtitle,
   ].filter(Boolean).join(" · ");
   const meta = (
     <span className="device-sub">
@@ -187,7 +198,7 @@ function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onF
           <IconVolumeOff size={14} /><span className="visually-hidden">{t("devices.autoHostMute")}</span>
         </span>
       )}
-      <span>{code}</span>
+      {!v11 && <span>{code}</span>}
       {subtitle && <span className="ellipsis">· {subtitle}</span>}
     </span>
   );
@@ -297,8 +308,12 @@ function DeviceItem({ device, online, session, disabled, videoReady, onOpen, onF
               />
             </div>
           )}
-          <button type="button" onClick={() => { setExpanded(false); setEditing(true); }}><IconPencil size={16} />{t("devices.rename")}</button>
-          <button type="button" onClick={onForget}><IconTrash size={16} />{t("devices.forget")}</button>
+          {!v11 && (
+            <>
+              <button type="button" onClick={() => { setExpanded(false); setEditing(true); }}><IconPencil size={16} />{t("devices.rename")}</button>
+              <button type="button" onClick={onForget}><IconTrash size={16} />{t("devices.forget")}</button>
+            </>
+          )}
         </div>
       )}
     </li>

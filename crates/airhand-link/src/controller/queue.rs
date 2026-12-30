@@ -171,9 +171,9 @@ pub(super) fn channel() -> (Sender, Receiver) {
 
 /// 编码（明文，带长度前缀）；写任务加密时在后面追加认证标签，这里先留好位置
 fn encode(msg: &ControllerMsg) -> Result<Bytes, Problem> {
-    let bytes = framing::encode_with_spare(msg, airhand_proto::handshake::SEAL_OVERHEAD);
+    let bytes = framing::encode_with_spare(msg, airhand_proto::intro::SEAL_OVERHEAD);
     if msg.lane() != airhand_proto::SessionLane::Control
-        || bytes.len() - framing::PREFIX + airhand_proto::handshake::SEAL_OVERHEAD
+        || bytes.len() - framing::PREFIX + airhand_proto::intro::SEAL_OVERHEAD
             > airhand_proto::MAX_CONTROL_MSG
     {
         return Err(Problem::failed(
@@ -541,7 +541,7 @@ mod tests {
         for m in messages {
             let wire = encode(&m).unwrap();
             assert!(
-                wire.len() - 4 + airhand_proto::handshake::SEAL_OVERHEAD
+                wire.len() - 4 + airhand_proto::intro::SEAL_OVERHEAD
                     <= airhand_proto::MAX_CONTROL_MSG
             );
             let ControllerMsg::Input { t, events } = m else {

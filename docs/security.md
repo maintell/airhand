@@ -2,6 +2,8 @@
 
 [← Back to README](../README.md) · [简体中文](security.zh-CN.md)
 
+> **v11 note**: the desktop client and web console have moved to control plane v11. A device is enrolled with administrator approval and gets a device certificate valid for about 50 years; access to the control plane and relay uses mutual TLS (mTLS, bound to the current certificate fingerprint), renewed automatically one year before expiry. Whether a controller may connect and which operations it may perform are decided by control-plane user/role/device policy (which may require administrator approval or local user consent); disabling, revoking or force-disconnecting takes effect immediately. Six-digit control codes, pairing codes and safety codes are no longer used. The control-code/pairing material below applies to the legacy 0.4.2 stack, Android/iOS clients and compatibility paths; the desktop client and web console no longer use these codes.
+
 ## Relay server and control codes
 
 - TLS 1.3 throughout (QUIC); the client verifies the server by **certificate fingerprint pinning**. Without a configured fingerprint the server's certificate is remembered on the first connection (trust on first use: `[server_trust]` in `config.toml`, Settings on Android, `server-trust.txt` for the web console), and a different certificate is refused afterwards

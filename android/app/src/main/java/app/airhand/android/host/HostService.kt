@@ -110,25 +110,34 @@ class HostService : Service() {
 
     private fun startNative() {
         val s = app.settings.value
-        val saved = app.hostCodes.load()
+        val acc = app.account.value
+        if (!acc.enrolled || !acc.ready || !acc.loggedIn) {
+            val kind = when {
+                !acc.enrolled -> "notEnrolled"
+                !acc.ready -> "notReady"
+                else -> "loginRequired"
+            }
+            HostState.update { it.copy(server = ServerState.Disconnected(Problem(kind))) }
+            return
+        }
+        val trust = if (acc.relayEndpoint.isNotBlank() && s.trustedServer == acc.relayEndpoint && s.trustedFp.isNotBlank()) {
+            JSONObject().put("server", acc.relayEndpoint).put("fp", s.trustedFp)
+        } else null
         val cfg = JSONObject()
-            .put("server", s.server)
-            .put("fingerprint", s.fingerprint)
-            .put("trust", s.primaryRelay.trustJson())
-            .put("name", app.settings.deviceName())
+            .put("server", acc.relayEndpoint)
+            .put("fingerprint", acc.relayFingerprint)
+            .put("trust", trust ?: JSONObject.NULL)
+            .put("name", acc.displayName.ifBlank { app.settings.deviceName() })
             .put("os", ControllerClient.osName())
             .put("version", BuildConfig.VERSION_NAME)
-            .put("reclaim", saved?.let { JSONObject().put("code", it.code).put("secret", it.secret) } ?: JSONObject.NULL)
+            .put("reclaim", JSONObject.NULL)
             .put("displays", JSONArray().put(ScreenCapture.displayInfo(ScreenCapture.screen(this)).toJson()))
             .put("codecs", JSONArray(ScreenCapture.encodable.map { it.wire }))
             .put("input", InputService.isEnabled(this))
             .put("viewOnly", s.hostViewOnly)
             .put("touch", Injector.touchSupported)
             .put("actions", JSONArray(Injector.supportedActions()))
-            // 本机的端到端加密身份：配对过的控制端靠它认出本机
-            .put("identity", app.settings.identity())
-            // 配对码、配对过的控制端（没有的话 Rust 生成配对码，用 pairing 事件交回来保存）
-            .put("pairing", app.pairing.value?.toJson() ?: JSONObject.NULL)
+            .put("device", acc.toJson())
         val h = try {
             Native.hostStart(cfg.toString())
         } catch (e: IllegalArgumentException) {
@@ -137,7 +146,6 @@ class HostService : Service() {
             return
         }
         handle = h
-        saved?.let { c -> HostState.update { it.copy(code = c.code.toString()) } }
         thread(name = "airhand-host-events", isDaemon = true) { pump(h) }
     }
 
@@ -177,9 +185,14 @@ class HostService : Service() {
                 updateNotification()
             }
             "registered" -> {
-                val code = e.getInt("code")
-                app.hostCodes.save(HostCode(code, e.getString("secret")))
-                HostState.update { it.copy(code = code.toString()) }
+                val code = e.optInt("code")
+                if (code > 0) {
+                    app.hostCodes.save(HostCode(code, e.getString("secret")))
+                    HostState.update { it.copy(code = code.toString()) }
+                } else {
+                    // v11：没有控制码，设备身份由控制面设备证书/设备 ID 决定
+                    HostState.update { it.copy(code = null) }
+                }
                 updateNotification()
             }
             "released" -> {
@@ -207,6 +220,27 @@ class HostService : Service() {
                 for (v in viewers) if (before[v.id] != v.viewOnly) notifyConnected(v)
             }
             "pairing" -> e.optJSONObject("state")?.let { app.pairing.save(Pairing.parse(it)) }
+            "consentRequest" -> {
+                HostState.update {
+                    it.copy(
+                        consent = ConsentRequest(
+                            sessionId = e.optString("sessionId"),
+                            name = e.optString("name"),
+                            ip = e.optString("ip"),
+                            deviceId = e.optString("deviceId"),
+                            scopes = e.optLong("scopes"),
+                            deadlineMs = e.optLong("deadlineMs"),
+                        ),
+                    )
+                }
+                updateNotification()
+                notifyConsent()
+            }
+            "consentResolved" -> {
+                val id = e.optString("sessionId")
+                HostState.update { st -> if (st.consent?.sessionId == id || id.isEmpty()) st.copy(consent = null) else st }
+                updateNotification()
+            }
             "video" -> {
                 val active = e.optBoolean("active")
                 capture?.setActive(active)
@@ -375,7 +409,9 @@ class HostService : Service() {
             viewers > 0 -> resources.getQuantityString(R.plurals.notification_viewers, viewers, viewers)
             else -> getString(R.string.notification_sharing)
         }
-        val text = code?.let { getString(R.string.notification_code, Code.format(it)) } ?: getString(R.string.notification_connecting)
+        val text = code?.let { getString(R.string.notification_code, Code.format(it)) }
+            ?: app.account.value.displayName.ifBlank { app.account.value.deviceId.take(8) }
+                .ifBlank { getString(R.string.notification_connecting) }
         val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CHANNEL) else
             @Suppress("DEPRECATION") Notification.Builder(this)
         return b.setSmallIcon(R.drawable.ic_stat_airhand)
@@ -386,6 +422,45 @@ class HostService : Service() {
             .setOnlyAlertOnce(true)
             .addAction(Notification.Action.Builder(null, getString(R.string.share_stop), stop).build())
             .build()
+    }
+
+    private fun answerConsentInternal(sessionId: String, accept: Boolean) {
+        val h = handle
+        if (h != 0L) {
+            Native.hostCall(h, JSONObject().put("op", "consent").put("sessionId", sessionId).put("accept", accept).toString())
+        }
+        HostState.update { if (it.consent?.sessionId == sessionId) it.copy(consent = null) else it }
+        getSystemService(NotificationManager::class.java)?.cancel(CONSENT_NOTIFICATION_ID)
+    }
+
+    /** 控制面要求本机同意连接：在通知栏提醒（完整的同意/拒绝对话框在“共享本机”页） */
+    private fun notifyConsent() {
+        val req = HostState.value.consent ?: return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CONNECTION_CHANNEL) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(CONNECTION_CHANNEL, getString(R.string.connections_channel), NotificationManager.IMPORTANCE_HIGH),
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this, 4,
+            Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_TAB, MainActivity.TAB_SHARE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val name = req.name.ifBlank { getString(R.string.unknown_device) }
+        val text = getString(R.string.host_consent_text, name, req.ip)
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CONNECTION_CHANNEL) else
+            @Suppress("DEPRECATION") Notification.Builder(this)
+        val n = b.setSmallIcon(R.drawable.ic_stat_airhand)
+            .setContentTitle(getString(R.string.host_consent_title))
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .build()
+        runCatching { nm.notify(CONSENT_NOTIFICATION_ID, n) }
     }
 
     companion object {
@@ -399,6 +474,7 @@ class HostService : Service() {
         private const val EXTRA_DATA = "data"
         private const val CHANNEL = "sharing"
         private const val NOTIFICATION_ID = 1
+        private const val CONSENT_NOTIFICATION_ID = 2
 
         @Volatile
         private var instance: HostService? = null
@@ -425,6 +501,11 @@ class HostService : Service() {
         fun setViewOnly(on: Boolean) {
             val h = instance?.handle ?: return
             if (h != 0L) Native.hostCall(h, JSONObject().put("op", "viewOnly").put("on", on).toString())
+        }
+
+        /** 回答 v11 主机同意请求（`consentRequest` 事件） */
+        fun answerConsent(sessionId: String, accept: Boolean) {
+            instance?.answerConsentInternal(sessionId, accept)
         }
 
         /** 换一个配对码（在共享时才有配对码可换） */

@@ -1,11 +1,11 @@
-//! Airhand v10 协议定义，只做编解码，不依赖异步运行时。
+//! Airhand v11 协议定义，只做编解码，不依赖异步运行时。
 //!
 //! # 两层协议
 //!
 //! | 层 | 谁解析 | 内容 | 版本 |
 //! |----|--------|------|------|
 //! | 信令 / 中转 | 中转服务器和客户端 | ALPN、[`signal`]、[`SessionHeader`]、数据报的会话 ID（[`datagram`]） | [`SIGNAL_VERSION`] |
-//! | 会话 | 只有会话两端 | 端到端握手（[`handshake`]）、[`session`] 消息、媒体包（[`media`]） | [`SESSION_VERSION`] |
+//! | 会话 | 只有会话两端 | 会话介绍（[`intro`]）、[`session`] 消息、媒体包（[`media`]） | [`SESSION_VERSION`] |
 //!
 //! 版本必须精确匹配，不协商区间或协议能力位。会话版本在端到端握手里校验；服务器不解析密文。
 //!
@@ -16,7 +16,7 @@
 //!   设置发送优先级，并原样转发后续字节。任一端的控制通道结束，整个中转会话结束。
 //! * 控制和大块通道各用一条常驻流；每帧画面、每次取用文件各开一条流。视频按路分配通道，见 [`SessionLane`]。
 //!   遇到丢包时，一帧不会卡住后续帧；发送方可以 reset 过时帧而不再重传，见 [`session`] 的“帧流”。
-//! * 流上每条消息是 `u32 LE 长度 | 负载`（[`framing`]）。端到端握手完成后，负载为 `密文 | 标签 | 计数`（[`handshake`]）。
+//! * 流上每条消息是 `u32 LE 长度 | 负载 | 8 字节明文计数`（[`framing`] / [`intro::COUNTER_LEN`]）；每段 QUIC/TLS 1.3 加密，无应用层加密。
 //! * 声音和只关心最新值的控制消息（Ping、Pong、画面确认、探测）使用 QUIC 数据报，不重传（[`datagram`]）。
 //!
 //! # 直连
@@ -29,11 +29,12 @@
 //! 控制帧和大部分控制数据报在中转与直连上发送同一份密文，接收端按计数去重。画面、声音走被控端选择的一条路；
 //! 大块消息只走中转。探测和回声在同一条路上往返，为选路提供数据。
 
+pub mod access;
 pub mod cbor;
 pub mod datagram;
 pub mod files;
 pub mod framing;
-pub mod handshake;
+pub mod intro;
 pub mod media;
 pub mod session;
 pub mod signal;
@@ -46,9 +47,9 @@ pub use stream::{MAX_FILE_STREAMS, MAX_FRAME_STREAMS, MAX_STREAMS, SessionHeader
 use cbor::open_enum;
 
 /// 信令及中转格式版本（客户端 ⇄ 服务器）。
-pub const SIGNAL_VERSION: u16 = 10;
+pub const SIGNAL_VERSION: u16 = 11;
 /// 端到端会话格式版本（被控端 ⇄ 控制端）。
-pub const SESSION_VERSION: u16 = 1;
+pub const SESSION_VERSION: u16 = 2;
 
 /// 信令 QUIC ALPN，具体版本由 Hello 校验。
 pub const ALPN: &[u8] = b"airhand/1";
@@ -58,7 +59,7 @@ pub const DIRECT_ALPN: &[u8] = b"airhand-direct/1";
 /// 控制码范围：6 位数字，首位不为 0。
 pub const CODE_MIN: u32 = 100_000;
 pub const CODE_MAX: u32 = 999_999;
-/// 配对码位数，由被控端本机生成（见 [`handshake`]）。
+/// 旧版配对码位数（v11 不再使用；保留仅供迁移期 UI 编译）。
 pub const PAIRING_DIGITS: usize = 6;
 /// 信令流单条消息上限。
 pub const MAX_SIGNAL_MSG: usize = 64 * 1024;

@@ -112,6 +112,14 @@ export type Problem =
   | { kind: "serverTimeout" }
   /** 重连时对方不在线（服务器确认过是之前连上的那台）：对方重新上线时会收到 onHostOnline */
   | { kind: "hostOffline" }
+  /** 连接需要管理员审批，但管理员拒绝了（不自动重连） */
+  | { kind: "approvalDenied" }
+  /** 连接需要管理员审批，但在批准前过期了（不自动重连） */
+  | { kind: "approvalExpired" }
+  /** 被控端本机用户拒绝了这次连接（不自动重连） */
+  | { kind: "hostDenied" }
+  /** 控制面策略拒绝了这次连接（不自动重连） */
+  | { kind: "policyDenied" }
   // 端到端加密（见 Rust 的 airhand_proto::handshake）
   /** 对方的身份（公钥）和记下的不一样：不自动重连，用户确认是对方重装之后输入配对码重新配对 */
   | { kind: "hostKeyChanged" }
@@ -142,6 +150,11 @@ export type Problem =
   /** 浏览器不允许读取剪贴板 */
   | { kind: "clipboardBlocked" };
 
+/** v11 连接中需要等待的关卡：管理员审批（带截止时间）或被控端本机用户同意 */
+export type ConnectionGate =
+  | { kind: "approval"; approvalId: string; expiresAtMs: number }
+  | { kind: "hostConsent" };
+
 /** 被控端发来的提示，与 Rust 端 airhand_link::controller::NoticeView 对应 */
 export type RemoteNotice =
   | { kind: "noDisplays" }
@@ -167,6 +180,8 @@ export interface AppInfo {
   pinned: boolean;
   /** 被控端看到的本控制端名称（桌面版是计算机名） */
   hostname: string;
+  /** 控制台协议版本：11 表示 v11 控制面（设备 UUID、无控制码/配对） */
+  protocolVersion?: number;
   lang: Lang;
   /** 配置文件（也保存着"我的设备"）的路径；网页版没有 */
   configPath?: string | null;
@@ -805,9 +820,10 @@ export interface Backend {
     view: MediaView | null,
     onEvent: (ev: SessionEvent) => void,
     clipboard: boolean,
+    onGate?: (gate: ConnectionGate) => void,
   ): Promise<SessionInfo>;
-  /** 在等的被控端（connect 返回过 hostOffline）重新上线了，参数是控制码（数字）。返回取消订阅的函数 */
-  onHostOnline(cb: (code: number) => void): () => void;
+  /** 在等的被控端（connect 返回过 hostOffline）重新上线了，参数是控制码（v10 数字）或设备 UUID（v11 字符串）。返回取消订阅的函数 */
+  onHostOnline(cb: (code: number | string) => void): () => void;
   /** 订阅当前服务器的设备列表，返回取消函数；与等待重连的会话无关。 */
   watchDevices(server: string, saved: readonly SavedDevice[], update: (presence: DevicePresence) => void): () => void;
   /** 对会话的操作（画面的确认由 Worker 在收到画面时自己发） */
@@ -871,6 +887,8 @@ export interface Backend {
   readonly host?: LocalHost;
   /** 本地 MCP 服务（只有桌面版） */
   readonly mcp?: McpApi;
+  /** v11 控制面设备身份与登录（只有桌面版） */
+  readonly device?: DeviceApi;
 }
 
 /** 本地 MCP（见 src-tauri/src/mcp/mod.rs 的 McpStatus） */
@@ -888,6 +906,36 @@ export interface McpApi {
   status(): Promise<McpStatus>;
   setEnabled(on: boolean): Promise<McpStatus>;
   resetToken(): Promise<McpStatus>;
+}
+
+/** v11 控制面设备身份与登录状态（与 Rust 的 device::DeviceStatus 对应） */
+export interface DeviceStatus {
+  protocolVersion: number;
+  enrolled: boolean;
+  ready: boolean;
+  deviceId: string | null;
+  tenantId: string | null;
+  controlUrl: string | null;
+  controlPlaneName: string | null;
+  name: string | null;
+  relayEndpoint: string | null;
+  pendingEnrollmentId: string | null;
+  lastError: string | null;
+  loggedIn: boolean;
+  sessionExpired: boolean;
+  userEmail: string | null;
+  userDisplayName: string | null;
+  tokenExpiresAtMs: number | null;
+}
+
+export interface DeviceApi {
+  status(): Promise<DeviceStatus>;
+  enroll(opts: { controlUrl: string; controlCaPem: string; displayName?: string }): Promise<DeviceStatus>;
+  cancelEnroll(): Promise<DeviceStatus>;
+  login(email: string, password: string): Promise<DeviceStatus>;
+  logout(): Promise<DeviceStatus>;
+  refresh(): Promise<DeviceStatus>;
+  onChanged(cb: (status: DeviceStatus) => void): () => void;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */

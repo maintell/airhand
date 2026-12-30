@@ -19,14 +19,26 @@ data class Viewer(
     val viewOnly: Boolean = false,
 )
 
+/** v11 控制面要求本机用户同意这次连接（`host_consent_required`） */
+data class ConsentRequest(
+    val sessionId: String,
+    val name: String,
+    val ip: String,
+    val deviceId: String = "",
+    val scopes: Long = 0,
+    val deadlineMs: Long = 0,
+)
+
 /** 本机作为被控端的状态（界面观察，[HostService] 更新）。配对码在 [app.airhand.android.data.PairingStore] 里 */
 data class HostStatus(
     /** 正在共享（前台服务在运行） */
     val running: Boolean = false,
-    /** 服务器分配的控制码（6 位） */
+    /** 服务器分配的控制码（6 位）；v11 不使用，恒为 null */
     val code: String? = null,
     val server: ServerState = ServerState.Connecting,
     val viewers: List<Viewer> = emptyList(),
+    /** 等待本机用户回答的连接同意请求 */
+    val consent: ConsentRequest? = null,
     /** 有人在看画面 */
     val streaming: Boolean = false,
     /** 共享停止的原因（例如在系统里停止了录屏），显示一次 */

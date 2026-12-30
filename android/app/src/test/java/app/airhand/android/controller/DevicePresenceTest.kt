@@ -12,9 +12,11 @@ import org.junit.Test
 class DevicePresenceTest {
     private val address = "relay.example:4433"
     private val presence = DevicePresence(address)
-    private val device = SavedDevice("123456", server = address, resume = "01aB".repeat(8))
+    private val uuid1 = "01a2bc92-d08a-7e05-8b3c-3e5fd8480c5f"
+    private val uuid2 = "01a2bc92-d08a-7e05-8b3c-3e5fd8480c60"
+    private val device = SavedDevice(uuid1, server = address)
 
-    private fun snapshot(command: JSONObject, online: List<Int> = emptyList(), offline: List<Int> = emptyList()) {
+    private fun snapshot(command: JSONObject, online: List<String> = emptyList(), offline: List<String> = emptyList()) {
         presence.snapshot(JSONObject()
             .put("generation", command.getLong("generation"))
             .put("online", JSONArray(online))
@@ -24,48 +26,40 @@ class DevicePresenceTest {
     @Test
     fun onlyValidCredentialsForThisRelay() {
         val command = presence.replace(listOf(
-            device.copy(server = "other:4433", resume = "ff".repeat(16)),
+            device.copy(server = "other:4433"),
             device.copy(code = "023456"),
             device.copy(code = "123-456"),
-            device.copy(code = "234567", resume = null),
-            device.copy(code = "345678", resume = "fe".repeat(15)),
-            device.copy(code = "456789", resume = "-1".repeat(16)),
+            device.copy(code = "not-a-uuid"),
             device.copy(server = address.uppercase()),
-            device.copy(resume = "ff".repeat(16)),
         ))!!
         assertEquals("watchDevices", command.getString("cmd"))
         val devices = command.getJSONArray("devices")
         assertEquals(1, devices.length())
         val entry = devices.getJSONObject(0)
-        assertEquals(123456, entry.getInt("code"))
-        val token = entry.getJSONArray("resume")
-        assertEquals(16, token.length())
-        assertEquals(1, token.getInt(0))
-        assertEquals(171, token.getInt(1))
+        assertEquals(uuid1, entry.getString("deviceId"))
         assertNull(presence.replace(listOf(device.copy(alias = "renamed"))))
     }
 
     @Test
     fun snapshotsReplaceAndOldGenerationsAreIgnored() {
-        val first = presence.replace(listOf(device, device.copy(code = "234567")))!!
-        snapshot(first, listOf(123456, 999999), listOf(234567))
-        assertEquals(mapOf("123456" to true, "234567" to false), presence.online.value)
-        snapshot(first, offline = listOf(123456))
-        assertEquals(mapOf("123456" to false), presence.online.value)
-        val rotated = device.copy(resume = "fe".repeat(16))
-        val second = presence.replace(listOf(rotated))!!
+        val first = presence.replace(listOf(device, device.copy(code = uuid2)))!!
+        snapshot(first, listOf(uuid1, "99999999-9999-4999-8999-999999999999"), listOf(uuid2))
+        assertEquals(mapOf(uuid1 to true, uuid2 to false), presence.online.value)
+        snapshot(first, offline = listOf(uuid1))
+        assertEquals(mapOf(uuid1 to false), presence.online.value)
+        val second = presence.replace(listOf(device))!!
         assertNotEquals(first.getLong("generation"), second.getLong("generation"))
-        snapshot(first, listOf(123456))
+        snapshot(first, listOf(uuid1))
         assertTrue(presence.online.value.isEmpty())
-        snapshot(second, listOf(123456))
+        snapshot(second, listOf(uuid1))
         assertEquals(true, presence.online.value[device.code])
         val cancel = presence.replace(emptyList())!!
         assertEquals(0, cancel.getJSONArray("devices").length())
         assertTrue(presence.online.value.isEmpty())
-        val reconnect = presence.replace(listOf(rotated))!!
-        snapshot(second, listOf(123456))
+        val reconnect = presence.replace(listOf(device))!!
+        snapshot(second, listOf(uuid1))
         assertTrue(presence.online.value.isEmpty())
-        snapshot(reconnect, listOf(123456))
+        snapshot(reconnect, listOf(uuid1))
         assertEquals(true, presence.online.value[device.code])
     }
 }

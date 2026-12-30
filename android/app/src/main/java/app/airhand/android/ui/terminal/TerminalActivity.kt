@@ -121,6 +121,7 @@ import app.airhand.android.controller.RemoteSession
 import app.airhand.android.controller.TerminalCommands
 import app.airhand.android.controller.TerminalSession
 import app.airhand.android.core.Code
+import app.airhand.android.core.displayCode
 import app.airhand.android.data.Settings
 import app.airhand.android.ui.AirhandActivity
 import app.airhand.android.ui.ConfirmDialog
@@ -232,7 +233,7 @@ private fun TerminalScreen(
     val label by s.label.collectAsState()
     val settings by app.settings.flow.collectAsState()
     val scrolledBack by s.scrolledBack.collectAsState()
-    val who = name.ifBlank { Code.format(session.code) }
+    val who = name.ifBlank { displayCode(session.code) }
     val live = phase == RemoteSession.Phase.Live
     val ready = live && termState == TerminalSession.TermState.OPEN
 

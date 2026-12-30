@@ -25,9 +25,10 @@ mod clipboard;
 mod clipfiles;
 mod config;
 mod console;
+mod device;
 mod devices;
 mod mcp;
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v10-e2e"))]
 mod e2e;
 mod ephemeral;
 mod fullscreen;
@@ -807,14 +808,6 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
     match id {
         // 也要启动控制端服务，不能只创建窗口
         "open" | "attention" => open_console(app),
-        "copy_code" => {
-            if let Some(code) = app.state::<AppState>().hub.borrow().host.code {
-                match clipboard::set_text(&format!("{code:06}")) {
-                    Ok(()) => info!("control code copied"),
-                    Err(e) => warn!("copying failed: {e}"),
-                }
-            }
-        }
         "kick_all" => do_action(app, Action::KickAll),
         "update_install" => {
             if let Some(u) = app.state::<AppState>().updater.get() {
@@ -853,53 +846,41 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
 #[serde(rename_all = "camelCase")]
 struct AppInfo {
     version: &'static str,
+    /// 控制台协议版本（v11：设备 UUID、控制面身份、无控制码/配对）
+    protocol_version: u32,
+    /// v11 固定分组键；中继地址/指纹由控制面下发，不暴露给界面
     server: String,
     pinned: bool,
     hostname: String,
     lang: Lang,
-    /// 配置文件（也保存着我的设备）的路径，控制台的菜单里显示
+    /// 配置文件（也保存着 [device]）的路径，控制台的菜单里显示
     config_path: Option<String>,
 }
 
 fn app_info() -> AppInfo {
     AppInfo {
         version: config::VERSION,
-        server: config::link().server.clone(),
-        pinned: config::pinned(),
+        protocol_version: config::PROTOCOL_VERSION,
+        server: "v11".into(),
+        pinned: true,
         hostname: sysinfo::host_identity().0,
         lang: i18n::current(),
         config_path: config::path().map(|p| p.display().to_string()),
     }
 }
 
-/// 我的设备（配置文件里本账户的）
+/// 我的设备：v11 从控制面 `/api/v1/device/targets` 读取，映射成前端设备列表（`code` 为设备 UUID）
 #[tauri::command]
 async fn devices_load() -> Vec<devices::Device> {
-    tauri::async_runtime::spawn_blocking(devices::load)
+    tauri::async_runtime::spawn_blocking(device::ui_devices)
         .await
         .unwrap_or_default()
 }
 
-/// 保存我的设备（控制台传来整个列表）
+/// v11 设备列表来自控制面，不在本地保存（保留命令给前端兼容调用）
 #[tauri::command]
-#[cfg_attr(not(windows), allow(unused_variables))]
-async fn devices_save(
-    state: tauri::State<'_, AppState>,
-    devices: Vec<devices::Device>,
-) -> Result<(), Problem> {
-    let list = tauri::async_runtime::spawn_blocking(move || devices::for_file(devices))
-        .await
-        .map_err(Problem::failed)?
-        .map_err(|e| Problem::failed(format!("{e:#}")))?;
-    // Windows 安装版：配置文件在安装目录里，由服务里的被控端维护（托盘没有写权限），经命名管道交给它写
-    #[cfg(windows)]
-    if state.service_mode {
-        return state.send_to_service(winsvc::ipc::ToAgent::SaveDevices { devices: list });
-    }
-    tauri::async_runtime::spawn_blocking(move || config::save_devices(&list))
-        .await
-        .map_err(Problem::failed)?
-        .map_err(|e| Problem::failed(format!("{e:#}")))
+async fn devices_save(_devices: Vec<devices::Device>) -> Result<(), Problem> {
+    Ok(())
 }
 
 /// 中转服务器的设置（控制台的服务器详情里显示、修改）
@@ -1236,6 +1217,11 @@ pub fn run() {
         std::process::exit(code);
     }
     init_logging();
+    // `airhand device ...`：无界面注册/登录/刷新（测试、脚本和排障用），不启动窗口/被控端
+    if std::env::args().nth(1).as_deref() == Some("device") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(device::cli(&args));
+    }
     // `airhand mcp`：本地 MCP 的 stdio 入口，不启动窗口/被控端，也不占单实例
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         std::process::exit(mcp::cli_stdio());
@@ -1265,6 +1251,8 @@ pub fn run() {
     }
     #[cfg(not(windows))]
     let service_mode = false;
+    // 为所有用户安装时设备私钥/审计种子要同时被 SYSTEM 服务和用户托盘解开（见 config::secret）
+    config::set_device_secret_machine_scope(service_mode);
     // 自动更新：这一份是怎么装的，决定能不能自己装新版本（见 update::Target）
     #[cfg(windows)]
     let update_target = update::Target::detect(service_mode, user_install);
@@ -1338,6 +1326,12 @@ pub fn run() {
             mcp::mcp_status,
             mcp::mcp_set_enabled,
             mcp::mcp_reset_token,
+            device::device_status,
+            device::device_enroll,
+            device::device_cancel_enroll,
+            device::device_login,
+            device::device_logout,
+            device::device_refresh,
             set_language,
             set_theme,
             wallpaper::wallpaper_load,
@@ -1462,6 +1456,7 @@ pub fn run() {
                 }
             });
             mcp::auto_start(app.handle());
+            device::start_background(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

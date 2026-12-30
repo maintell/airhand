@@ -1,0 +1,11 @@
+[package]
+name = "v11-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+airhand-proto = { path = "../../crates/airhand-proto" }
+airhand-link = { path = "../../crates/airhand-link" }
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

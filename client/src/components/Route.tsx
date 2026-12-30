@@ -1,5 +1,5 @@
 import { useCallback, useId, useState } from "react";
-import type { RoutePolicy, RouteStats } from "../lib/api";
+import { api, type RoutePolicy, type RouteStats } from "../lib/api";
 import { useT } from "../lib/i18n";
 import { store, useStore } from "../lib/store";
 import { IconCheck, IconChevron, IconLink, IconServer, IconSettings } from "./Icons";
@@ -93,7 +93,7 @@ export function RouteIndicator({ route, direct, target, popout = false }: {
             {!popout && (
               <button type="button" className="route-settings" onClick={() => {
                 setOpen(false);
-                store.openSettings("server");
+                store.openSettings(api.device ? "device" : "server");
               }}>
                 <IconSettings size={15} />{t("route.preference")}
               </button>

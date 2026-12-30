@@ -1,4 +1,4 @@
-//! 被控端的端到端身份和授权（协议见 `airhand_proto::handshake`）：本机的身份密钥、配对码、配对过的控制端。
+//! 被控端的端到端身份和授权（协议见 `airhand_proto::intro`）：本机的身份密钥、配对码、配对过的控制端。
 //!
 //! * 都保存在 config.toml 里（`[host]`、`[[paired]]`，见 [`crate::config`]），身份密钥和配对码加密保存；
 //! * 配对的规则（没配对过的都要配对码、连错几次暂停、换码之后旧握手作废）和 Android 共用，在
@@ -10,7 +10,7 @@ use tokio::sync::watch;
 
 use airhand_link::host::{Admitted, Gate, Pairing, PairingState, PairingStore};
 use airhand_link::secure::{Identity, PairingAttempt, hex};
-use airhand_proto::handshake::PublicKey;
+use airhand_proto::intro::PublicKey;
 use tracing::{info, warn};
 
 use crate::config;
@@ -129,13 +129,14 @@ impl DesktopGate {
                 session_id,
                 peer: airhand_proto::signal::Peer {
                     name: a.name.clone(),
+                    device_id: [0; 16],
                     ip,
                 },
                 safety: Some(a.safety.clone()),
-                terminal: a.mode == airhand_proto::handshake::SessionMode::Terminal,
-                application: a.mode == airhand_proto::handshake::SessionMode::Application,
-                extension: matches!(a.mode, airhand_proto::handshake::SessionMode::Extension(_)),
-                view_only: a.mode == airhand_proto::handshake::SessionMode::ViewOnly,
+                terminal: a.mode == airhand_proto::intro::SessionMode::Terminal,
+                application: a.mode == airhand_proto::intro::SessionMode::Application,
+                extension: matches!(a.mode, airhand_proto::intro::SessionMode::Extension(_)),
+                view_only: a.mode == airhand_proto::intro::SessionMode::ViewOnly,
             });
         });
     }
@@ -176,68 +177,6 @@ impl Gate for DesktopGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use airhand_link::host::pairing::MAX_FAILURES;
-
-    /// 名额被占满时，真的握手也被拒绝，控制端不会出现在托盘的列表里；名额放掉之后暂停配对，托盘里看得到
-    #[tokio::test]
-    async fn reserved_pairing_budget_rejects_a_real_handshake_without_publishing_a_controller() {
-        use airhand_link::secure::{
-            InitiatorParams, ResponderParams, controller_intro, initiate, respond,
-        };
-        let hub = crate::status::new_hub();
-        let gate = DesktopGate::load(hub.clone());
-        let reserved: Vec<_> = (0..MAX_FAILURES)
-            .map(|_| gate.begin_pairing().unwrap())
-            .collect();
-        let code = reserved[0].code().to_string();
-        assert_eq!(hub.borrow().host.pairing.as_deref(), Some(code.as_str()));
-        let me = Identity::generate();
-        let intro = controller_intro(
-            "unverified",
-            "test",
-            Default::default(),
-            false,
-            Vec::new(),
-            false,
-        );
-        let (a, b) = tokio::io::duplex(65536);
-        let (mut ar, mut aw) = tokio::io::split(a);
-        let (br, mut bw) = tokio::io::split(b);
-        let (initiator, init) = initiate(InitiatorParams {
-            code: 123456,
-            me: &me,
-            host_key: None,
-            pairing: Some(&code),
-            intro: &intro,
-        })
-        .unwrap();
-        let (controller, host) = tokio::join!(
-            initiator.finish(&mut ar, &mut aw),
-            respond(
-                &init,
-                &mut bw,
-                async { Ok(br) },
-                ResponderParams {
-                    code: 123456,
-                    gate: &*gate
-                }
-            ),
-        );
-        let error = controller
-            .err()
-            .expect("a sixth concurrent attempt must be refused");
-        assert_eq!(
-            error.downcast_ref::<airhand_link::Problem>(),
-            Some(&airhand_link::Problem::PairingUnavailable)
-        );
-        assert!(host.is_err());
-        assert!(hub.borrow().host.controllers.is_empty());
-        drop(reserved);
-        assert!(hub.borrow().host.pairing_locked);
-        gate.new_pairing_code();
-        assert!(!hub.borrow().host.pairing_locked);
-        assert_ne!(hub.borrow().host.pairing.as_deref(), Some(code.as_str()));
-    }
 
     /// 托盘里的配对过几个跟着变；更换控制码时全部忘掉
     #[test]

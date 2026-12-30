@@ -145,12 +145,24 @@ pub struct ScreenshotOut {
     pub png: Vec<u8>,
 }
 
+impl Drop for DesktopSession {
+    fn drop(&mut self) {
+        if let Some(sid) = self.sid.get().copied() {
+            self.svc.disconnect(sid);
+        }
+    }
+}
+
 impl DesktopSession {
     pub fn new(svc: Arc<ControllerService>, guard: Option<SessionGuard>) -> Arc<Self> {
         Arc::new(Self { svc, sid: OnceLock::new(), state: Arc::new(DesktopState::new()), _guard: guard })
     }
     pub fn bind(&self, sid: u32) {
         let _ = self.sid.set(sid);
+    }
+    /// 已绑定的会话号（未绑定为 None）。
+    pub fn bound_sid(&self) -> Option<u32> {
+        self.sid.get().copied()
     }
     pub fn is_closed(&self) -> bool {
         self.state.inner.lock().unwrap().closed.is_some()

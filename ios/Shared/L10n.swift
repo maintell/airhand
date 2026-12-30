@@ -26,10 +26,10 @@ enum L {
         "control_hint": "查看对方屏幕，操作远程设备。",
         "view_only_hint": "只看画面、听声音，不操作对方设备，也不同步剪贴板。",
         "connect_paste": "粘贴", "connect_no_code_in_clipboard": "剪贴板里没有控制码",
-        "my_devices": "我的设备", "my_devices_empty": "连接成功的设备会保存在这里，下次点一下就能连",
+        "my_devices": "我的设备", "my_devices_empty": "当前账号没有可连接的设备",
         "device_online": "设备在线", "device_offline": "设备离线",
-        "device_waiting": "对方不在线 · 上线后自动连接", "copy_code": "复制控制码",
-        "device_delete_title": "删除设备？", "device_delete_text": "从“我的设备”里删除“%@”。之后需要重新输入控制码才能连接。",
+        "device_waiting": "对方不在线 · 上线后自动连接", "copy_code": "复制设备 ID",
+        "device_delete_title": "删除设备？", "device_delete_text": "从“我的设备”里移除“%@”。刷新设备列表后若该账号仍可访问会重新出现。",
         "device_deleted": "已删除“%@”", "device_name_placeholder": "名称",
         "device_auto_privacy": "连接时自动开启防窥模式",
         "device_auto_host_mute": "连接时自动静音被控端",
@@ -47,7 +47,7 @@ enum L {
         "safety_match": "数字一致：可以继续使用。",
         "safety_mismatch": "数字不一致：连接可能被拦截，请立即断开。",
         // 共享本机
-        "share_intro_title": "让别人远程查看这台设备", "share_intro_body": "开始共享后，对方在 Airhand 里输入本机的控制码和配对码（配对码只在第一次要）就能看到这台设备的屏幕和声音。只把这两个码告诉信任的人。",
+        "share_intro_title": "让别人远程查看这台设备", "share_intro_body": "开始共享后，已获授权的账号可以在 Airhand 的设备列表里看到并连接这台设备，查看它的屏幕和声音。",
         "share_view_only": "iOS 不允许其他应用操作本机，所以对方只能看、不能操作。",
         "share_start": "开始共享屏幕", "share_start_hint": "点按后在系统弹窗里选择“开始直播”",
         "share_your_code": "本机控制码", "share_ready": "等待对方连接", "share_pairing": "配对码",
@@ -303,6 +303,27 @@ enum L {
         "problem_host_ended": "对方结束了会话", "problem_host_unresponsive": "对方无响应", "problem_kicked": "对方断开了你的连接",
         "problem_code_changed": "对方更换了控制码", "problem_session_ended": "会话已结束", "problem_no_session": "会话不存在",
         "problem_failed": "出错了：%@",
+        // v11 控制面设备与账号
+        "account_section": "设备与账号", "account_control_url": "控制面地址", "account_control_url_hint": "https://host:38443",
+        "account_ca": "控制面 CA 证书", "account_ca_hint": "控制面根 CA 的 PEM 证书；留空则使用系统根证书",
+        "account_ca_none": "使用系统根证书", "account_ca_set": "已填写自定义 CA 证书",
+        "account_device_name": "设备名称", "account_register": "注册本机设备", "account_register_again": "重新注册",
+        "account_register_again_text": "重新注册会生成新的设备身份，旧证书随即失效。继续吗？",
+        "account_register_hint": "注册后需要管理员在控制面批准这台设备。",
+        "account_registering": "等待管理员批准…", "account_device_id": "设备 ID", "account_status": "账号",
+        "account_login": "登录账号", "account_login_required": "登录控制面账号后获取可连接的设备",
+        "account_session_expired": "登录已过期，请重新登录", "account_email": "邮箱", "account_password": "密码",
+        "account_logout": "退出登录", "account_logout_text": "退出本机账号登录？设备注册和证书会保留。",
+        "account_logged_in": "已登录：%@", "account_refresh": "刷新",
+        "account_waiting_approval": "等待管理员批准…", "account_waiting_host": "等待对方设备同意…",
+        "account_setup_required": "请在 设置 → 设备与账号 注册本机设备并登录账号",
+        "account_no_devices": "当前账号没有可连接的设备",
+        "share_not_registered": "共享前请先在 设置 → 设备与账号 注册设备并登录账号",
+        "host_consent_title": "允许远程连接？", "host_consent_text": "%@（%@）请求连接本机。",
+        "host_consent_accept": "允许", "host_consent_deny": "拒绝",
+        "problem_not_enrolled": "请先在 设置 → 设备与账号 注册本机设备并登录账号",
+        "problem_login_required": "请先在 设置 → 设备与账号 登录账号",
+        "problem_not_ready": "设备注册信息不完整，请在 设置 → 设备与账号 刷新或重新注册",
     ]
 
     // MARK: English
@@ -319,10 +340,10 @@ enum L {
         "control_hint": "See the screen and control the remote device.",
         "view_only_hint": "Watch and listen without controlling the remote device or syncing the clipboard.",
         "connect_paste": "Paste", "connect_no_code_in_clipboard": "No control code in the clipboard",
-        "my_devices": "My devices", "my_devices_empty": "Devices you connect to are saved here — one tap to connect next time",
+        "my_devices": "My devices", "my_devices_empty": "No devices are available for this account",
         "device_online": "Device online", "device_offline": "Device offline",
-        "device_waiting": "Offline · connects when it's back", "copy_code": "Copy control code",
-        "device_delete_title": "Delete device?", "device_delete_text": "Remove “%@” from My devices. You'll need the control code to connect again.",
+        "device_waiting": "Offline · connects when it's back", "copy_code": "Copy device ID",
+        "device_delete_title": "Delete device?", "device_delete_text": "Remove “%@” from My devices. It can reappear after refreshing if this account still has access.",
         "device_deleted": "Deleted “%@”", "device_name_placeholder": "Name",
         "device_auto_privacy": "Start privacy mode when connecting",
         "device_auto_host_mute": "Mute host speakers when connecting",
@@ -338,7 +359,7 @@ enum L {
         "safety_check": "The first time you connect, check the safety code on the other device or ask the other person to read it over the phone. Compare all six digits for this connection.",
         "safety_match": "If the codes match, you can continue.",
         "safety_mismatch": "If they differ, disconnect immediately. Someone may be intercepting the connection.",
-        "share_intro_title": "Let someone view this device", "share_intro_body": "Once you start sharing, others can see this device's screen and hear its sound by entering the control code and pairing code (needed only the first time) in Airhand. Only share them with people you trust.",
+        "share_intro_title": "Let someone view this device", "share_intro_body": "Once you start sharing, authorized accounts can see and connect to this device from their device list in Airhand to view its screen and hear its sound.",
         "share_view_only": "iOS doesn't let other apps operate this device, so viewers can watch but not control.",
         "share_start": "Start sharing the screen", "share_start_hint": "Then tap “Start Broadcast” in the system sheet",
         "share_your_code": "Control code", "share_ready": "Waiting for someone to connect", "share_pairing": "Pairing code",
@@ -584,6 +605,27 @@ enum L {
         "problem_host_ended": "The remote ended the session", "problem_host_unresponsive": "The remote isn't responding", "problem_kicked": "The remote disconnected you",
         "problem_code_changed": "The remote changed its control code", "problem_session_ended": "The session ended", "problem_no_session": "No such session",
         "problem_failed": "Something went wrong: %@",
+        // v11 control plane device & account
+        "account_section": "Device & account", "account_control_url": "Control plane URL", "account_control_url_hint": "https://host:38443",
+        "account_ca": "Control plane CA certificate", "account_ca_hint": "PEM certificate of the control plane root CA; leave empty to use system roots",
+        "account_ca_none": "Using system roots", "account_ca_set": "Custom CA certificate set",
+        "account_device_name": "Device name", "account_register": "Register device", "account_register_again": "Register again",
+        "account_register_again_text": "Registering again creates a new device identity; the old certificate stops working. Continue?",
+        "account_register_hint": "After registering, an administrator must approve this device in the control plane.",
+        "account_registering": "Waiting for administrator approval…", "account_device_id": "Device ID", "account_status": "Account",
+        "account_login": "Sign in", "account_login_required": "Sign in to the control plane account to load devices",
+        "account_session_expired": "Sign-in expired. Sign in again.", "account_email": "Email", "account_password": "Password",
+        "account_logout": "Sign out", "account_logout_text": "Sign out on this device? The device registration and certificate stay.",
+        "account_logged_in": "Signed in as %@", "account_refresh": "Refresh",
+        "account_waiting_approval": "Waiting for administrator approval…", "account_waiting_host": "Waiting for the remote device to accept…",
+        "account_setup_required": "Register this device and sign in under Settings → Device & account",
+        "account_no_devices": "No devices are available for this account",
+        "share_not_registered": "Register this device and sign in under Settings → Device & account before sharing",
+        "host_consent_title": "Allow remote connection?", "host_consent_text": "%@ (%@) wants to connect to this device.",
+        "host_consent_accept": "Allow", "host_consent_deny": "Deny",
+        "problem_not_enrolled": "Register this device and sign in under Settings → Device & account",
+        "problem_login_required": "Sign in under Settings → Device & account",
+        "problem_not_ready": "Device registration is incomplete; refresh or register again under Settings → Device & account",
     ]
 }
 
@@ -630,6 +672,9 @@ enum Messages {
         case "codeChanged": return L.t("problem_code_changed")
         case "sessionEnded": return L.t("problem_session_ended")
         case "noSession": return L.t("problem_no_session")
+        case "notEnrolled": return L.t("problem_not_enrolled")
+        case "loginRequired": return L.t("problem_login_required")
+        case "notReady": return L.t("problem_not_ready")
         default: return L.t("problem_failed", d.isEmpty ? p.kind : d)
         }
     }

@@ -216,6 +216,21 @@ pub unsafe extern "C" fn ah_check_fingerprint(fp: *const c_char) -> *mut c_char 
 
 // ───────────────────────────── 控制端 ─────────────────────────────
 
+/// v11 设备账号命令：`config` 是上次保存的设备设置 JSON，`cmd` 是命令 JSON；
+/// 返回 `{"ok":...}` 或 `{"err":Problem}`（见 `airhand_mobile::device::command`）。阻塞调用，应在后台线程调用
+///
+/// # Safety
+/// `config`、`cmd` 是以 0 结尾的字符串
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_device_call(config: *const c_char, cmd: *const c_char) -> *mut c_char {
+    let config = unsafe { read_str(config) }.unwrap_or_default();
+    let cmd = unsafe { read_str(cmd) }.unwrap_or_default();
+    out_str(Some(guard(
+        r#"{"err":{"kind":"failed","detail":"panic"}}"#.to_string(),
+        || airhand_mobile::device::command(&config, &cmd),
+    )))
+}
+
 /// 开始连接服务器（自动重连）。配置见 `airhand_mobile::ctl::LinkSettings`。失败返回 0，原因写进 `err`
 ///
 /// # Safety

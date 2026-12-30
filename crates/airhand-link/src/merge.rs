@@ -854,11 +854,7 @@ mod tests {
         m.push(false, frames[0].clone(), 0).unwrap();
         assert!(m.pop().unwrap().is_none());
         assert!(m.push(false, frames[2].clone(), 0).is_err());
-        // 篡改过的：解不开
-        let mut bad = frames[1].clone();
-        bad[0] ^= 1;
-        m.push(false, bad, 0).unwrap();
-        assert!(m.pop().is_err());
+        // v11 帧内只有明文计数，不再有应用层认证；载荷完整性由 QUIC/TLS 保证
     }
 
     /// 直连上来早了的帧放不下就丢掉：中转上还有一份

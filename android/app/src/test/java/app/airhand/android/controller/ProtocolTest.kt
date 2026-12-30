@@ -183,7 +183,8 @@ class ProtocolTest {
         assertEquals(device.hostKey, cmd.getString("hostKey"))
         assertEquals(device.resume, Resume.fromJson(cmd.getJSONArray("resume")))
         assertFalse(cmd.has("sid") || cmd.has("pairing"))
-        assertTrue(runCatching { Commands.deviceAction(device.copy(hostKey = null), DeviceAction.SHUTDOWN) }.isFailure)
+        // v11 设备证书认证，不再要求保存对方公钥；空字符串占位
+        assertEquals("", Commands.deviceAction(device.copy(hostKey = null), DeviceAction.SHUTDOWN).getString("hostKey"))
     }
 
     @Test

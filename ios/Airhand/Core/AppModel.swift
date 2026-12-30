@@ -21,6 +21,7 @@ final class AppModel {
     }
 
     let devices: DeviceStore
+    let account: DeviceAccountStore
     let games: GameStore
     /// 检查更新（见 Updater.swift）
     let updater = Updater()
@@ -90,15 +91,18 @@ final class AppModel {
     private init() {
         let initial = AppSettings.load()
         settings = initial
+        account = DeviceAccountStore()
         devices = DeviceStore(primary: initial.server)
         games = GameStore(primary: initial.server)
-        controller = Self.makeController(initial.selectedRelay.server)
+        controller = Self.makeController()
         controllers[controller.address] = controller
         hostLive = HostLive.load()
+        devices.syncV11(account.value.targets)
         devices.onChange = { [weak self] list in
             guard let self, self.foreground else { return }
             self.controller.watchDevices(list)
         }
+        account.onChange = { [weak self] _ in self?.accountChanged() }
         IPC.observe(IPC.hostLive) { [weak self] in
             self?.hostLive = HostLive.load()
             self?.settings.readHostTrust()
@@ -111,15 +115,37 @@ final class AppModel {
         }
     }
 
-    private static func makeController(_ address: String) -> ControllerClient {
-        ControllerClient(address: address, settings: { AppModel.shared.settings }, learnTrust: { server, fp in
-            AppModel.shared.settings.learnTrust(server, fp: fp)
+    private static func makeController() -> ControllerClient {
+        ControllerClient(address: DeviceStore.v11Server, settings: { AppModel.shared.settings },
+                         account: { AppModel.shared.account.value }, learnTrust: { server, fp in
+            let app = AppModel.shared
+            if server == app.account.value.relayEndpoint {
+                app.settings.learnV11Trust(server, fp: fp)
+            } else {
+                app.settings.learnTrust(server, fp: fp)
+            }
         })
+    }
+
+    private func accountChanged() {
+        devices.syncV11(account.value.targets)
+        controller.onAccountChanged()
+    }
+
+    /// 在应用级后台队列执行设备账号命令（注册轮询/登录/刷新），结果写回账号存储。
+    func accountCall(_ cmd: JSON, completion: ((JSON) -> Void)? = nil) {
+        account.call(cmd, completion: completion)
     }
 
     func setForeground(_ active: Bool) {
         foreground = active
-        if active { settings.readHostTrust() }
+        if active {
+            settings.readHostTrust()
+            // 回到前台时刷新账号状态（令牌过期、目标设备、证书续期）
+            if account.value.enrolled && account.value.loggedIn && !account.busy {
+                accountCall(["cmd": "refresh"])
+            }
+        }
         controller.setForeground(active)
         controller.watchDevices(active ? devices.list : [])
     }
@@ -129,19 +155,14 @@ final class AppModel {
     }
 
     private func updateControllers(from old: AppSettings) {
-        for (address, client) in controllers {
-            if old.deviceName == settings.deviceName, old.relay(address)?.needsRestart(settings.relay(address)) == false { continue }
-            if session?.server == address { closeSession() }
-            for t in terminals where t.server == address { closeTerminal(t) }
-            controllers[address] = nil
-            client.dispose()
-        }
-        let address = settings.selectedRelay.server
-        let next = controllers[address] ?? Self.makeController(address)
-        guard controller !== next else { return }
-        controllers[address] = next
-        controller.watchDevices([])
-        controller.setForeground(false)
+        // v11 的服务器/中继来自控制面，不受本地中转列表变化影响；只有本机名称会改变连接配置。
+        guard old.deviceName != settings.deviceName else { return }
+        if session != nil { closeSession() }
+        closeTerminals()
+        controllers.removeAll()
+        controller.dispose()
+        let next = Self.makeController()
+        controllers[next.address] = next
         controller = next
         connectError = nil
         pairingFor = nil

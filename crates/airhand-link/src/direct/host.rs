@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use airhand_proto::SessionLane;
-use airhand_proto::handshake::RoutePolicy;
+use airhand_proto::intro::{DirectBind, RoutePolicy};
 use airhand_proto::session::{DirectOffer, HostDatagram, HostMsg, PathReport, PathState};
-use anyhow::{Context, Result};
-use quinn::{Connection, Endpoint, RecvStream};
+use anyhow::{Context, Result, anyhow, bail};
+use quinn::{Connection, Endpoint};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -46,8 +46,14 @@ const RETRY_AFTER_FAILURE: [Duration; 2] = [Duration::from_secs(10), Duration::f
 struct HubState {
     /// 正在发候选地址的会话有几个：只有这时才接受直连
     offering: usize,
-    /// 控制端的证书指纹 → 等它连过来的会话
-    expecting: HashMap<[u8; 32], mpsc::Sender<Connection>>,
+    /// 会话 ID → 等控制端带 DirectBind 连过来的会话
+    expecting: HashMap<u64, BindingExpect>,
+}
+
+struct BindingExpect {
+    grant_id: [u8; 16],
+    controller_device_id: Option<[u8; 16]>,
+    tx: mpsc::Sender<Connection>,
 }
 
 /// 被控端和服务器的一条连接上的直连（见模块说明）
@@ -78,8 +84,8 @@ impl Drop for Offering {
     }
 }
 
-/// 一个会话在等证书指纹是这个的控制端连过来（[`DirectHub::expect`]），丢掉时不再等
-struct Expecting(Arc<DirectHub>, [u8; 32]);
+/// 一个会话在等控制端带 DirectBind 连过来（[`DirectHub::expect`]），丢掉时不再等
+struct Expecting(Arc<DirectHub>, u64);
 
 impl Drop for Expecting {
     fn drop(&mut self) {
@@ -94,8 +100,9 @@ impl DirectHub {
         endpoint: &Endpoint,
         punch: &Punch,
         relay: &Connection,
+        cfg: &crate::net::LinkConfig,
     ) -> Result<(Arc<Self>, OwnedTask<()>)> {
-        let cert = Cert::generate()?;
+        let cert = Cert::from_link(cfg)?;
         endpoint.set_server_config(Some(tls::server_config(&cert)?));
         let hub = Arc::new(Self {
             endpoint: endpoint.clone(),
@@ -114,11 +121,23 @@ impl DirectHub {
         Offering(self.clone())
     }
 
-    fn expect(self: &Arc<Self>, controller: [u8; 32]) -> (mpsc::Receiver<Connection>, Expecting) {
+    fn expect(
+        self: &Arc<Self>,
+        session_id: u64,
+        grant_id: [u8; 16],
+        controller_device_id: Option<[u8; 16]>,
+    ) -> (mpsc::Receiver<Connection>, Expecting) {
         let (tx, rx) = mpsc::channel(1);
-        self.state.lock().unwrap().expecting.insert(controller, tx);
+        self.state.lock().unwrap().expecting.insert(
+            session_id,
+            BindingExpect {
+                grant_id,
+                controller_device_id,
+                tx,
+            },
+        );
         self.expected.notify_waiters();
-        (rx, Expecting(self.clone(), controller))
+        (rx, Expecting(self.clone(), session_id))
     }
 
     async fn accept(self: Arc<Self>) {
@@ -143,18 +162,49 @@ impl DirectHub {
         }
     }
 
-    /// 控制端连过来：握手，按它证书的指纹交给在等它的会话（会话可能还没收到它的回答：等一会儿）
+    /// 控制端连过来：完成 mTLS 握手，读取控制流的首条 `DirectBind{session_id, grant_id}`，
+    /// 核对证书设备 ID（如果配置了 device CA）与活跃会话一致后交给在等它的会话。
     async fn arrive(&self, incoming: quinn::Incoming) -> Result<()> {
         let conn = incoming.accept()?.await?;
-        let fp = tls::peer_fingerprint(&conn).context("no client certificate")?;
-        loop {
-            let expected = self.expected.notified();
-            let to = self.state.lock().unwrap().expecting.get(&fp).cloned();
-            if let Some(to) = to {
-                return to.send(conn).await.ok().context("the session ended");
+        let peer_id = tls::peer_device_id(&conn);
+        let _peer_fp = tls::peer_fingerprint(&conn).context("no client certificate")?;
+        let mut recv = tokio::time::timeout(CONNECT_TIMEOUT, conn.accept_uni())
+            .await
+            .map_err(|_| anyhow!("timed out waiting for DirectBind"))??;
+        let mut buf = Vec::new();
+        let got = tokio::time::timeout(CONNECT_TIMEOUT, crate::wire::read_frame(&mut recv, 4096, &mut buf))
+            .await
+            .map_err(|_| anyhow!("timed out reading DirectBind"))??;
+        anyhow::ensure!(got, "connection closed before DirectBind");
+        let bind: DirectBind =
+            airhand_proto::framing::decode_known(&buf).context("invalid DirectBind")?;
+        let to = {
+            let st = self.state.lock().unwrap();
+            let Some(expect) = st.expecting.get(&bind.session_id) else {
+                bail!("no session is expecting a direct connection");
+            };
+            if expect.grant_id != bind.grant_id {
+                bail!("DirectBind grant_id does not match the session");
             }
-            expected.await;
-        }
+            if let Some(want) = expect.controller_device_id {
+                let strict = self
+                    .cert
+                    .device_ca_pem
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty());
+                let ok = match peer_id {
+                    Some(got) => got == want,
+                    None => !strict,
+                };
+                if !ok {
+                    bail!("controller device certificate does not match the session ticket");
+                }
+            }
+            expect.tx.clone()
+        };
+        drop(recv);
+        to.send(conn).await.ok().context("the session ended")?;
+        Ok(())
     }
 }
 
@@ -181,6 +231,10 @@ pub(crate) struct Session {
     pub keyframe: mpsc::WeakSender<Request>,
     /// 会话开始了（发了 Hello）才开始：之前不把本机的地址告诉控制端
     pub started: Arc<Notify>,
+    /// 本次会话的 GrantTicket grant_id（直连绑定）
+    pub grant_id: [u8; 16],
+    /// 本次会话授权票据里的控制端设备 ID
+    pub controller_device_id: Option<[u8; 16]>,
 }
 
 /// 会话的直连任务（见模块说明）。会话结束时被丢掉
@@ -207,6 +261,8 @@ pub(crate) async fn run(mut s: Session) {
         );
         // 先开始接受再发：控制端一收到就会连过来
         let offering = hub.offering();
+        let (mut arrived, _expecting) =
+            hub.expect(s.session_id, s.grant_id, s.controller_device_id);
         let token = rand::random();
         let offer = DirectOffer {
             round,
@@ -218,16 +274,17 @@ pub(crate) async fn run(mut s: Session) {
         if s.out.send(&HostMsg::Direct(offer)).is_err() {
             return;
         }
-        let conn = establish(&mut s, round, token).await;
+        let conn = establish(&mut s, round, token, &mut arrived).await;
         drop(offering);
+        drop(_expecting);
         let used = match conn {
-            Ok((conn, first)) => {
+            Ok(conn) => {
                 info!(
                     session_id = s.session_id,
                     peer = %conn.remote_address(),
                     "direct connection established, media path not yet selected"
                 );
-                serve(&mut s, round, conn, first).await
+                serve(&mut s, round, conn).await
             }
             Err(state) => {
                 info!(
@@ -267,12 +324,13 @@ pub(crate) async fn run(mut s: Session) {
     }
 }
 
-/// 等控制端回答这一轮、打洞、等它连过来。返回它用的那条连接和它在上面开的第一条流（见 [`chosen`]）
+/// 等控制端回答这一轮、打洞、等它带着 DirectBind 连过来
 async fn establish(
     s: &mut Session,
     round: u32,
     token: [u8; 16],
-) -> Result<(Connection, RecvStream), PathState> {
+    arrived: &mut mpsc::Receiver<Connection>,
+) -> Result<Connection, PathState> {
     let answer = tokio::time::timeout(ANSWER_TIMEOUT, async {
         loop {
             let a = s.answers.recv().await?;
@@ -286,7 +344,6 @@ async fn establish(
     .flatten()
     .ok_or(PathState::NoAnswer)?;
     let hub = s.link.hub.clone();
-    let (mut arrived, _expecting) = hub.expect(answer.cert);
     let addrs = usable(&answer.addrs, &hub.endpoint);
     if addrs.is_empty() {
         return Err(PathState::Unavailable);
@@ -294,16 +351,17 @@ async fn establish(
     debug!(session_id = s.session_id, ?addrs, "punching");
     let mut listening = hub.punch.listen_with(token, &addrs);
     let mut shots = hub.punch.shots(&addrs, answer.punch);
-    let pick = chosen(&mut arrived);
-    tokio::pin!(pick);
     let result = tokio::time::timeout(CONNECT_TIMEOUT, async {
         loop {
             tokio::select! {
                 addr = shots.next(&mut listening.learned) => debug!(%addr, "punching the observed controller port"),
-                c = &mut pick => return c,
+                conn = arrived.recv() => return conn,
             }
         }
-    }).await.ok().flatten();
+    })
+    .await
+    .ok()
+    .flatten();
     result.ok_or_else(|| {
         if listening.heard() {
             PathState::HandshakeFailed
@@ -313,42 +371,15 @@ async fn establish(
     })
 }
 
-/// 控制端连过来的直连里它用的那一条，和它在上面开的第一条流。
-///
-/// 它往本端的每个地址都发起连接，好几个地址通到这里时（同一台电脑的不同地址、局域网的 IPv4 和 IPv6……）会连上好几条。
-/// 它用它那边先连上的那条，马上在上面开控制通道，其余的关掉；这边要是也拿先连上的那条，两边的"先"不一定是同一条：
-/// 这边用着它已经关掉的那条，它用着这边不要的那条，直连通了却用不上。所以这边等的是第一条开了流的连接。
-/// 其余的连接随之丢掉（关掉）。`arrived` 没有连接要来了时返回 `None`
-async fn chosen(arrived: &mut mpsc::Receiver<Connection>) -> Option<(Connection, RecvStream)> {
-    let mut opened = JoinSet::new();
-    loop {
-        tokio::select! {
-            Some(conn) = arrived.recv() => {
-                opened.spawn(async move {
-                    let first = conn.accept_uni().await;
-                    (conn, first)
-                });
-            }
-            // 只匹配 `Some(_)`：没被选中、被关掉的连接不能让这个分支在这一轮 select 里停用（见 lanes 的 Router::run）
-            Some(r) = opened.join_next() => {
-                if let Ok((conn, Ok(first))) = r {
-                    return Some((conn, first));
-                }
-            }
-            else => return None,
-        }
-    }
-}
-
-/// 直连通着的时候：两条路上探测，按 [`Selector`] 换路，直到直连断了。`first`：控制端在它上面开的第一条流。
+/// 直连通着的时候：两条路上探测，按 [`Selector`] 换路，直到直连断了。
 /// 本端的通道开不了（直连没用上）时返回 false
-async fn serve(s: &mut Session, round: u32, conn: Connection, first: RecvStream) -> bool {
+async fn serve(s: &mut Session, round: u32, conn: Connection) -> bool {
     let mut tasks = JoinSet::new();
     tasks.spawn(accept_direct(
         conn.clone(),
         s.session_id,
         s.feed.clone(),
-        Some(first),
+        None,
     ));
     match open_lane(&conn, s.session_id, SessionLane::Control).await {
         Ok(send) => {
@@ -462,44 +493,4 @@ fn apply(s: &Session, sw: Switch) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tests::quic_pair;
-
-    /// 控制端从两个地址都连上了：先到这边的那条它没选（还没来得及关），它在后到的那条上开了控制通道。
-    /// 这边要用后那条，而不是先连上的那条（那样两边用的不是同一条，直连通了却用不上）
-    #[tokio::test]
-    async fn the_host_uses_the_connection_the_controller_chose() {
-        let (_ignored, first) = quic_pair().await;
-        let (picked, second) = quic_pair().await;
-        let want = second.stable_id();
-        let (tx, mut arrived) = mpsc::channel(1);
-        tokio::spawn(async move {
-            tx.send(first).await.unwrap();
-            tx.send(second).await.unwrap();
-        });
-        let controller = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let mut lane = picked.open_uni().await.unwrap();
-            lane.write_all(b"lane").await.unwrap();
-            lane
-        };
-        let (got, _lane) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(5), chosen(&mut arrived)),
-            controller
-        );
-        let (conn, mut stream) = got.unwrap().unwrap();
-        assert_eq!(conn.stable_id(), want);
-        let mut b = [0u8; 4];
-        stream.read_exact(&mut b).await.unwrap();
-        assert_eq!(&b, b"lane");
-    }
-
-    /// 一条连接也没来、也不会再来了：不等
-    #[tokio::test]
-    async fn no_connection_no_choice() {
-        let (tx, mut arrived) = mpsc::channel::<Connection>(1);
-        drop(tx);
-        assert!(chosen(&mut arrived).await.is_none());
-    }
-}
+mod tests {}

@@ -3,11 +3,22 @@
 // 会话和桌面版一样走 WebSocket（console.ts），连的是同一个端口的 `/ws`。网页版自己的：
 // * 剪贴板在浏览器里同步（navigator.clipboard），规则与桌面版相同：只同步连接之后的变化，并抑制回声；
 // * 没有被控端、托盘和窗口；"我的设备"不保存。
-import type { AppInfo, Backend, Command, ConnectOptions, Problem, SessionEvent, SessionInfo } from "../api";
+import type { AppInfo, Backend, Command, ConnectionGate, ConnectOptions, Problem, SavedDevice, SessionEvent, SessionInfo } from "../api";
 import { ConsoleLink, type MediaView } from "../console";
 import { getLang } from "../i18n";
 import { THEME_KEY, type ThemePref } from "../theme";
 import { browserWallpaper, type Wallpaper } from "../wallpaper";
+
+interface V11Target {
+  deviceId: string
+  displayName?: string
+  os?: string
+  online?: boolean
+  scopes?: string[]
+  requiresHostConsent?: boolean
+  requiresAdminApproval?: boolean
+  forceRelay?: boolean
+}
 
 /** 一个会话的剪贴板同步 */
 interface Clip {
@@ -32,11 +43,24 @@ function consoleUrl(): string {
   return url.href;
 }
 
+interface V11Config {
+  protocolVersion?: number
+  controlPlaneName?: string
+  relay?: { endpoint?: string; fingerprint?: string }
+  console?: { enabled?: boolean; path?: string }
+}
+
+/** 同源相对地址（页面在 /console/ 下时为 /console/api/...） */
+function pageUrl(rel: string): string {
+  return new URL(rel, location.href).toString()
+}
+
 class WebConsole extends ConsoleLink implements Backend {
   readonly kind = "web" as const;
   /** 在浏览器的标签页里，没有自己的窗口 */
   readonly frame = null;
 
+  private configPromise: Promise<V11Config> | null = null;
   private clips = new Set<Clip>();
   /** 最近一次读到 / 写入的本机剪贴板文本 */
   private clipSeen: string | null = null;
@@ -55,9 +79,35 @@ class WebConsole extends ConsoleLink implements Backend {
     window.addEventListener("focus", () => void this.syncClipboard(false));
   }
 
+  /** v11：控制面下发的公开配置；旧版 airhand-web 没有这个接口，返回 {}。 */
+  private v11Config(): Promise<V11Config> {
+    if (!this.configPromise) {
+      this.configPromise = fetch(pageUrl("api/config"), { credentials: "same-origin" })
+        .then((r) => (r.ok ? r.json() : {}))
+        .then((v: V11Config) => (v && v.protocolVersion === 11 ? v : {}))
+        .catch(() => ({}));
+    }
+    return this.configPromise;
+  }
+
   override async appInfo(): Promise<AppInfo> {
+    const cfg = await this.v11Config();
+    if (cfg.protocolVersion === 11) {
+      // v11 同源挂载在控制面 /console/：没登录时跳到管理后台登录页（登录后回到本页）
+      const me = await fetch(pageUrl("api/me"), { credentials: "same-origin" }).catch(() => null);
+      if (me && me.status === 401) {
+        const next = location.pathname + location.search;
+        location.assign("/admin/?next=" + encodeURIComponent(next));
+        return new Promise<AppInfo>(() => {});
+      }
+    }
     // 界面语言由浏览器决定
-    return { ...(await super.appInfo()), lang: getLang() };
+    const info = await super.appInfo();
+    if (cfg.protocolVersion === 11) {
+      // v11：设备来自控制面的 targets（loadDevices）；server 用固定分组键与 SavedDevice.server 对应
+      return { ...info, protocolVersion: 11, server: "v11", pinned: true, lang: getLang() };
+    }
+    return { ...info, lang: getLang() };
   }
 
   override async connect(
@@ -66,6 +116,7 @@ class WebConsole extends ConsoleLink implements Backend {
     view: MediaView | null,
     onEvent: (ev: SessionEvent) => void,
     clipboard: boolean,
+    onGate?: (gate: ConnectionGate) => void,
   ): Promise<SessionInfo> {
     const clip: Clip = { sid: null, enabled: clipboard, synced: this.clipSeen };
     this.clips.add(clip);
@@ -76,7 +127,7 @@ class WebConsole extends ConsoleLink implements Backend {
       onEvent(ev);
     };
     try {
-      const info = await super.connect(code, opts, view, events, clipboard);
+      const info = await super.connect(code, opts, view, events, clipboard, onGate);
       clip.sid = info.sid;
       return info;
     } catch (e) {
@@ -227,9 +278,25 @@ class WebConsole extends ConsoleLink implements Backend {
   onWindowFullscreenExit() {
     return () => {};
   }
-  // 网页版不保存"我的设备"（不写浏览器的存储）：只在本页面的内存里，刷新后清空
+  // 旧版网页控制台不保存"我的设备"；v11 从控制面 /api/targets 读取当前用户可连接的设备。
   async loadDevices() {
-    return null;
+    const cfg = await this.v11Config();
+    if (cfg.protocolVersion !== 11) return null;
+    const res = await fetch(pageUrl("api/targets"), { credentials: "same-origin" });
+    if (res.status === 401) throw { kind: "notConnected" } satisfies Problem;
+    if (!res.ok) return [];
+    const data = (await res.json()) as { items?: V11Target[] };
+    return (data.items ?? []).map((t) => ({
+      server: "v11",
+      code: t.deviceId,
+      alias: null,
+      name: t.displayName || t.deviceId,
+      os: t.os || "",
+      resume: null,
+      lastUsed: 0,
+      quality: null,
+      hostKey: null,
+    } satisfies SavedDevice));
   }
   async saveDevices() {}
 }

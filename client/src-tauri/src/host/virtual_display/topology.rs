@@ -963,7 +963,7 @@ mod tests {
 
     #[test]
     fn layout_uses_distinct_sources_for_mixed_resolutions_and_preserves_local_clones() {
-        use airhand_proto::handshake::{ExtensionPosition::*, ExtensionResolution};
+        use airhand_proto::intro::{ExtensionPosition::*, ExtensionResolution};
         let path = |src, dst, on| {
             let mut p = DISPLAYCONFIG_PATH_INFO::default();
             p.sourceInfo.id = src;
@@ -1074,7 +1074,7 @@ mod tests {
 
     #[test]
     fn extension_splits_a_clone_without_replacing_local_sources() {
-        use airhand_proto::handshake::{ExtensionPosition, ExtensionResolution};
+        use airhand_proto::intro::{ExtensionPosition, ExtensionResolution};
         // 0 和 1 是本机屏，虚拟屏在同一块显卡上，正和 1 镜像，2 是空闲的源
         let path = |src, dst, active: bool| {
             let mut p = DISPLAYCONFIG_PATH_INFO::default();

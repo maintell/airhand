@@ -118,6 +118,7 @@ mod tests {
             devices: vec![],
             version: "0.5.8".into(),
             session_guard: None,
+            token_watch: None,
         }
     }
     fn slow(_: Arc<crate::peer::PeerManager>, _: Value, _: Cancel) -> BoxFuture<crate::ToolResult<ToolOutput>> {

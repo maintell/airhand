@@ -7,8 +7,6 @@ import UserNotifications
 struct ShareView: View {
     @Bindable var app: AppModel
     @State private var confirmKick = false
-    @State private var confirmNewCode = false
-    @State private var confirmForget = false
     @State private var confirmStop = false
 
     private var live: HostLive? { app.sharing ? app.hostLive : nil }
@@ -17,10 +15,6 @@ struct ShareView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if !app.settings.relays.isEmpty {
-                        Label("\(L.t("server_primary")) · \(app.settings.server)", systemImage: "server.rack")
-                            .font(.subheadline).foregroundStyle(Theme.sub)
-                    }
                     if let live {
                         sharing(live)
                     } else {
@@ -49,12 +43,6 @@ struct ShareView: View {
         .confirmationDialog(L.t("share_kick_all"), isPresented: $confirmKick, titleVisibility: .visible) {
             Button(L.t("share_kick_all"), role: .destructive) { HostCommand.send("kickAll") }
         } message: { Text(L.t("share_kick_text")) }
-        .confirmationDialog(L.t("share_new_code_title"), isPresented: $confirmNewCode, titleVisibility: .visible) {
-            Button(L.t("share_new_code"), role: .destructive) { app.newHostCode() }
-        } message: { Text(L.t("share_new_code_text")) }
-        .confirmationDialog(L.t("share_forget_paired_title"), isPresented: $confirmForget, titleVisibility: .visible) {
-            Button(L.t("forget"), role: .destructive) { app.forgetPaired() }
-        } message: { Text(L.t("share_forget_paired_text")) }
         .confirmationDialog(L.t("share_stop_title"), isPresented: $confirmStop, titleVisibility: .visible) {
             Button(L.t("share_stop"), role: .destructive) { HostCommand.send("stop") }
         } message: { Text(L.t("share_stop_text")) }
@@ -63,7 +51,9 @@ struct ShareView: View {
     // ── 没在共享 ──
 
     private var intro: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let acc = app.account.value
+        let canShare = acc.enrolled && acc.ready && acc.loggedIn
+        return VStack(alignment: .leading, spacing: 18) {
             Card(padding: 20) {
                 VStack(alignment: .leading, spacing: 14) {
                     ZStack {
@@ -71,7 +61,7 @@ struct ShareView: View {
                         Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 28, weight: .semibold)).foregroundStyle(.white)
                     }
                     Text(L.t("share_intro_title")).font(.title3.weight(.bold)).foregroundStyle(Theme.text)
-                    Text(L.t("share_intro_body")).font(.subheadline).foregroundStyle(Theme.sub)
+                    Text(L.t("share_intro_body")).font(.subheadline).foregroundStyle(Theme.sub).fixedSize(horizontal: false, vertical: true)
                     Label(L.t("share_view_only"), systemImage: "eye").font(.footnote).foregroundStyle(Theme.sub)
                     Label(L.t("share_audio_note"), systemImage: "speaker.wave.2").font(.footnote).foregroundStyle(Theme.sub)
                 }
@@ -79,22 +69,15 @@ struct ShareView: View {
             if !SharedStore.hasGroup {
                 Label(L.t("share_no_group"), systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(Theme.warn)
             }
+            if !canShare {
+                Label(L.t("share_not_registered"), systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+            }
             BroadcastButton(title: L.t("share_start"))
                 .frame(height: 56)
+                .disabled(!canShare)
+                .opacity(canShare ? 1 : 0.5)
             Text(L.t("share_start_hint")).font(.footnote).foregroundStyle(Theme.sub).frame(maxWidth: .infinity)
-            if let c = SavedHostCode.load() {
-                Card {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(L.t("share_your_code")).font(.caption).foregroundStyle(Theme.sub)
-                            Text(Code.format(String(c.code))).font(.system(size: 26, weight: .bold, design: .rounded)).monospacedDigit()
-                                .foregroundStyle(Theme.text)
-                        }
-                        Spacer()
-                        Image(systemName: "lock.fill").foregroundStyle(Theme.faint)
-                    }
-                }
-            }
         }
     }
 
@@ -110,11 +93,9 @@ struct ShareView: View {
             }
             Spacer()
         }
-        codeCard(live)
+        deviceCard
         viewers(live)
         VStack(spacing: 10) {
-            Button { confirmNewCode = true } label: { Label(L.t("share_new_code"), systemImage: "arrow.triangle.2.circlepath").frame(maxWidth: .infinity) }
-                .buttonStyle(SecondaryButtonStyle())
             Button { if live.viewers.isEmpty { HostCommand.send("stop") } else { confirmStop = true } } label: {
                 Label(L.t("share_stop"), systemImage: "stop.circle.fill").frame(maxWidth: .infinity)
             }
@@ -122,50 +103,18 @@ struct ShareView: View {
         }
     }
 
-    private func codeCard(_ live: HostLive) -> some View {
-        Card(padding: 20) {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L.t("share_your_code")).font(.subheadline).foregroundStyle(Theme.sub)
-                    if let c = live.code {
-                        Text(Code.format(String(c)))
-                            .font(.system(size: 46, weight: .heavy, design: .rounded)).monospacedDigit()
-                            .foregroundStyle(Theme.gradient)
-                            .textSelection(.enabled)
-                    } else {
-                        ProgressView().tint(Theme.c3).frame(height: 54)
-                    }
-                }
+    private var deviceCard: some View {
+        let acc = app.account.value
+        let name = acc.displayName.trimmingCharacters(in: .whitespaces).isEmpty ? AppModel.deviceName(app.settings) : acc.displayName
+        return Card(padding: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L.t("account_device_name")).font(.subheadline).foregroundStyle(Theme.sub)
+                Text(name).font(.title3.weight(.bold)).foregroundStyle(Theme.text)
                 Divider().overlay(Theme.stroke)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(L.t("share_pairing")).font(.subheadline).foregroundStyle(Theme.sub)
-                        Spacer()
-                        Button(L.t("share_pairing_new")) { HostCommand.send("newPairingCode") }.font(.caption.weight(.semibold))
-                    }
-                    Text(live.pairingCode.map { Code.format($0) } ?? "— — —")
-                        .font(.system(size: 30, weight: .bold, design: .rounded)).monospacedDigit()
-                        .foregroundStyle(live.pairingLocked ? Theme.faint : Theme.text)
-                    Text(live.pairingLocked ? L.t("share_pairing_locked") : L.t("share_pairing_desc"))
-                        .font(.caption).foregroundStyle(live.pairingLocked ? Theme.warn : Theme.sub)
-                    if live.pairedCount > 0 {
-                        Button(L.t("share_forget_paired", live.pairedCount)) { confirmForget = true }.font(.caption.weight(.semibold))
-                    }
-                }
-                HStack(spacing: 10) {
-                    Button {
-                        UIPasteboard.general.string = live.code.map { Code.format(String($0)) } ?? ""
-                        app.show(L.t("copied"))
-                    } label: { Label(L.t("copy"), systemImage: "doc.on.doc").frame(maxWidth: .infinity) }
-                        .buttonStyle(SecondaryButtonStyle())
-                    if let c = live.code {
-                        ShareLink(item: L.t("share_code_message", Code.format(String(c)), live.pairingCode.map { Code.format($0) } ?? "")) {
-                            Label(L.t("share"), systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(SecondaryButtonStyle())
-                    }
-                }
+                Text(L.t("account_device_id")).font(.caption).foregroundStyle(Theme.sub)
+                Text(acc.deviceId).font(.callout.monospaced()).foregroundStyle(Theme.text).textSelection(.enabled)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

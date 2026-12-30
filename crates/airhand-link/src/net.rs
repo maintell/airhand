@@ -54,6 +54,20 @@ pub struct LinkConfig {
     pub name: String,
     /// 本机操作系统，仅用于展示
     pub os: String,
+    /// v11：租户 ID 与设备 ID（与 mTLS 设备证书 SAN 一致；未配置时为零，服务器会拒绝）
+    pub tenant_id: [u8; 16],
+    pub device_id: [u8; 16],
+    /// 控制端的设备绑定用户 JWT；被控端为 `None`
+    pub user_token: Option<String>,
+    /// 设备 mTLS 证书与私钥（PEM，控制面注册审批后签发）
+    pub client_cert_pem: Option<String>,
+    pub client_key_pem: Option<String>,
+    /// 控制面 GrantTicket 验签公钥（Ed25519 32 字节，来自信任包 `tokenKeys`）
+    pub grant_public_key: Option<[u8; 32]>,
+    /// 设备 CA 证书（PEM，来自信任包 `deviceCaPem`；用于直连 v2 校验对端设备证书）
+    pub device_ca_pem: Option<String>,
+    /// 端点签名审计用的 Ed25519 种子（32 字节；v11 被控端从审计密钥文件读取，未配置时不上报审计）
+    pub audit_key: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for LinkConfig {
@@ -126,7 +140,49 @@ impl LinkConfig {
             trust,
             name: name.into(),
             os: os.into(),
+            tenant_id: [0; 16],
+            device_id: [0; 16],
+            user_token: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            grant_public_key: None,
+            device_ca_pem: None,
+            audit_key: None,
         })
+    }
+
+    /// 配置 v11 设备身份（租户/设备 ID、可选的用户令牌、GrantTicket 验签公钥）。
+    pub fn with_auth(
+        mut self,
+        tenant_id: [u8; 16],
+        device_id: [u8; 16],
+        user_token: Option<String>,
+        grant_public_key: [u8; 32],
+    ) -> Self {
+        self.tenant_id = tenant_id;
+        self.device_id = device_id;
+        self.user_token = user_token;
+        self.grant_public_key = Some(grant_public_key);
+        self
+    }
+
+    /// 配置设备 mTLS 证书与私钥（PEM）。
+    pub fn with_client_cert(mut self, cert_pem: String, key_pem: String) -> Self {
+        self.client_cert_pem = Some(cert_pem);
+        self.client_key_pem = Some(key_pem);
+        self
+    }
+
+    /// 配置信任包里的设备 CA（PEM，用于直连 v2 校验对端设备证书）。
+    pub fn with_device_ca(mut self, pem: String) -> Self {
+        self.device_ca_pem = Some(pem);
+        self
+    }
+
+    /// 配置端点签名审计的 Ed25519 种子（32 字节）。
+    pub fn with_audit_key(mut self, seed: [u8; 32]) -> Self {
+        self.audit_key = Some(seed);
+        self
     }
 
     /// 没有配置指纹时，第一次连上时记下的指纹存进 `store`（配置了指纹时不用它）
@@ -239,17 +295,33 @@ struct Seen {
 }
 
 /// `expected`：只认这个指纹；`None` 表示第一次连接，什么证书都接受（指纹记在 `seen` 里）
-fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
+fn client_config(
+    expected: Option<[u8; 32]>,
+    seen: Arc<Seen>,
+    client_cert: Option<&str>,
+    client_key: Option<&str>,
+) -> Result<ClientConfig> {
+    use rustls::pki_types::pem::PemObject;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
             provider,
             pin: expected,
             seen,
-        }))
-        .with_no_client_auth();
+        }));
+    let mut tls = match (client_cert, client_key) {
+        (Some(cert), Some(key)) => {
+            let chain: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<_, _>>()?;
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes())?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .context("bad device mTLS certificate/key")?
+        }
+        _ => builder.with_no_client_auth(),
+    };
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(Arc::new(transport_config()));
@@ -311,6 +383,7 @@ async fn attempt(
     sni: Arc<str>,
     expected: Option<[u8; 32]>,
     mismatch: Arc<AtomicBool>,
+    cfg: LinkConfig,
 ) -> Result<Attempt> {
     let seen = Arc::new(Seen::default());
     let (socket, punch, runtime) =
@@ -318,7 +391,12 @@ async fn attempt(
     let mut endpoint =
         Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
             .context("can't create a QUIC endpoint")?;
-    endpoint.set_default_client_config(client_config(expected, seen.clone())?);
+    endpoint.set_default_client_config(client_config(
+        expected,
+        seen.clone(),
+        cfg.client_cert_pem.as_deref(),
+        cfg.client_key_pem.as_deref(),
+    )?);
     let result = endpoint.connect(addr, &sni)?.await;
     if seen.mismatch.load(Ordering::Relaxed) {
         mismatch.store(true, Ordering::Relaxed);
@@ -340,6 +418,7 @@ async fn connect_any(
     sni: String,
     expected: Option<[u8; 32]>,
     mismatch: Arc<AtomicBool>,
+    cfg: &LinkConfig,
 ) -> Result<Attempt> {
     const STAGGER: Duration = Duration::from_millis(250);
     type Attempts = JoinSet<Result<Attempt>>;
@@ -348,7 +427,13 @@ async fn connect_any(
     let mut tasks: Attempts = JoinSet::new();
     let mut last_err: Option<anyhow::Error> = None;
     let spawn = |tasks: &mut Attempts, addr: SocketAddr| {
-        tasks.spawn(attempt(addr, sni.clone(), expected, mismatch.clone()));
+        tasks.spawn(attempt(
+            addr,
+            sni.clone(),
+            expected,
+            mismatch.clone(),
+            cfg.clone(),
+        ));
     };
     if let Some(addr) = next.next() {
         spawn(&mut tasks, addr);
@@ -419,9 +504,16 @@ async fn handshake(
     let (addrs, sni) = resolve(&cfg.server).await?;
     let expected = cfg.expected();
     let (endpoint, punch, conn, fp) =
-        connect_any(&cfg.server, addrs.clone(), sni.clone(), expected, mismatch).await?;
+        connect_any(&cfg.server, addrs.clone(), sni.clone(), expected, mismatch, cfg).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
-    let hello = ClientHello::new(role, cfg.name.clone(), cfg.os.clone());
+    let hello = ClientHello::new(
+        role,
+        cfg.name.clone(),
+        cfg.os.clone(),
+        env!("CARGO_PKG_VERSION").to_string(),
+        cfg.tenant_id,
+        cfg.device_id,
+    );
     let mut out = framing::encode(&hello);
     if let Some(m) = first {
         framing::append_msg(&mut out, m);
@@ -464,6 +556,7 @@ async fn handshake(
             sni,
             fp,
             last: Default::default(),
+            cfg: cfg.clone(),
         });
     }
     Ok(Signal {
@@ -484,6 +577,7 @@ pub(crate) struct Observer {
     sni: String,
     fp: [u8; 32],
     last: tokio::sync::Mutex<Option<(Instant, Option<SocketAddr>)>>,
+    cfg: LinkConfig,
 }
 
 impl Observer {
@@ -496,10 +590,16 @@ impl Observer {
             return result;
         }
         let mut attempts = JoinSet::new();
-        let cfg = client_config(Some(self.fp), Arc::new(Seen::default())).ok()?;
+        let cfg = client_config(
+            Some(self.fp),
+            Arc::new(Seen::default()),
+            self.cfg.client_cert_pem.as_deref(),
+            self.cfg.client_key_pem.as_deref(),
+        )
+        .ok()?;
         for &addr in &self.other {
             if let Ok(conn) = endpoint.connect_with(cfg.clone(), addr, &self.sni) {
-                attempts.spawn(observe(conn, addr.is_ipv4()));
+                attempts.spawn(observe(conn, addr.is_ipv4(), self.cfg.clone()));
             }
         }
         let result = tokio::time::timeout(Duration::from_millis(900), async {
@@ -520,13 +620,16 @@ impl Observer {
     }
 }
 
-async fn observe(connecting: quinn::Connecting, ipv4: bool) -> Result<SocketAddr> {
+async fn observe(connecting: quinn::Connecting, ipv4: bool, cfg: LinkConfig) -> Result<SocketAddr> {
     let conn = connecting.await?;
     let (mut tx, mut rx) = conn.open_bi().await?;
     tx.write_all(&framing::encode(&ClientHello::new(
         Role::Observe,
-        String::new(),
-        String::new(),
+        cfg.name.clone(),
+        cfg.os.clone(),
+        env!("CARGO_PKG_VERSION").to_string(),
+        cfg.tenant_id,
+        cfg.device_id,
     )))
     .await?;
     tx.finish()?;
@@ -657,6 +760,11 @@ impl Reconnect {
         }
     }
 
+    /// 立即重试（例如拿到新的登录令牌）：重置退避等待
+    pub fn reset_delay(&mut self) {
+        self.delay = Self::FIRST;
+    }
+
     /// 开始一次连接
     pub fn begin(&mut self) {
         (self.report)(ServerState::Connecting);
@@ -714,11 +822,13 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let (socket, _, rt) = crate::direct::bind(addr).unwrap();
         let ep = Endpoint::new_with_abstract_socket(Default::default(), None, socket, rt).unwrap();
+        let cfg = LinkConfig::new("127.0.0.1:1", "", "", "").unwrap();
         let probe = |fp| Observer {
             other: vec![addr],
             sni: "localhost".into(),
             fp,
             last: Default::default(),
+            cfg: cfg.clone(),
         };
         let wrong = probe([0; 32]);
         let reject = async {
@@ -740,9 +850,16 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 hello,
-                ClientHello::new(Role::Observe, String::new(), String::new())
+                ClientHello::new(
+                    Role::Observe,
+                    String::new(),
+                    String::new(),
+                    env!("CARGO_PKG_VERSION").to_string(),
+                    [0; 16],
+                    [0; 16]
+                )
             );
-            let mut hello = ServerHello::new(None);
+            let mut hello = ServerHello::new(None, 0);
             hello.observed = Some(conn.remote_address());
             crate::wire::write_msg(&mut tx, &hello).await.unwrap();
             tx.finish().unwrap();

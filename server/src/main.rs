@@ -1,24 +1,24 @@
-//! Airhand 中转服务器。
+//! Airhand 中转服务器（协议 v11）。
 //!
 //! 环境变量：
 //! * `AIRHAND_LISTEN`        监听地址，默认 `[::]:4433`（UDP 双栈，不可用时回退 IPv4）
 //! * `AIRHAND_CERT`          证书路径，默认 `data/cert.pem`，`data` 是服务端程序旁边的文件夹（不存在则自动创建，证书不存在则自动生成）
 //! * `AIRHAND_KEY`           私钥路径，默认 `data/key.pem`（同上）
-//! * `AIRHAND_DB`            SQLite 数据库（固定控制码的绑定表、作废了的控制码，见 [`codes`]），默认和证书放在同一个目录（默认 `data/airhand.db`）
 //! * `AIRHAND_CERT_NAMES`    自动生成证书时的 SAN，逗号分隔，默认 `airhand,localhost`
 //! * `AIRHAND_MAX_SESSIONS`  每台被控端最多同时被几个控制端连接，默认 4
 //! * `AIRHAND_MAX_CONNS_PER_IP` 同一个来源（IPv4 地址 / IPv6 的 /64）最多同时有几条连接，默认 128
-//!   （网页控制台每个标签页一条；公司出口 IP 后面可能有很多台被控端）
-//! * `AIRHAND_NEW_CODES_PER_IP` 同一个来源（IPv4 地址 / IPv6 的 /48）10 分钟内最多分配几个新控制码，默认 30
-//!   （取回原来的控制码不算）
 //! * `AIRHAND_CONNECTS_PER_MINUTE` 同一个来源（IPv4 地址 / IPv6 的 /64）一分钟内最多向同一台被控端发起几个会话，默认 6
-//!   （不低于 `AIRHAND_MAX_SESSIONS`；带重连凭证的也算）
 //! * `AIRHAND_MAX_FILE_SIZE` 剪贴板传文件时一次粘贴经中转最多传多少，默认 `50MiB`（可以写 `512KiB`、`2GiB`、字节数；
 //!   `0`：中转不传文件，只能走直连；`unlimited`：不限）。直连通着时不受它限制（见 `airhand_proto::files`）
+//! * `AIRHAND_CONTROL_URL`   控制面内部 API 地址，默认 `https://127.0.0.1:38444`
+//! * `AIRHAND_CONTROL_CA`    验证控制面服务端证书的 service CA PEM 路径（HTTPS 时必填）
+//! * `AIRHAND_RELAY_CERT` / `AIRHAND_RELAY_KEY`  中继节点内部 mTLS 客户端证书/私钥 PEM 路径
+//! * `AIRHAND_RELAY_ID` / `AIRHAND_RELAY_NAME`  中继节点注册 ID 与显示名
 //! * `RUST_LOG`              日志级别，默认 `info`
 
 mod broker;
-mod codes;
+mod control;
+mod identity;
 mod tls;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -27,11 +27,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airhand_proto::ALPN;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
+use broker::TrustState;
+use control::{
+    ControlClient, HttpControl, RegisterRelayReq, TrustBundle,
+};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tracing::info;
+use tracing::{info, warn};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -88,16 +92,35 @@ pub fn transport_config() -> TransportConfig {
     t
 }
 
+/// 中继的 QUIC/TLS 配置：ALPN `airhand/1`，TLS 1.3；`device_ca_pem` 存在时要求客户端出示
+/// `device CA` 签发的设备证书（mTLS），否则不要求（仅单元测试/本地开发使用）。
 pub fn server_config(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
+    device_ca_pem: Option<&str>,
 ) -> Result<ServerConfig> {
+    use rustls::pki_types::pem::PemObject;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .context("the certificate and private key don't match")?;
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let mut tls = if let Some(ca_pem) = device_ca_pem.filter(|p| !p.trim().is_empty()) {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(cert?).context("bad device CA certificate")?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .context("can't build the device certificate verifier")?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain, key)
+            .context("the certificate and private key don't match")?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .context("the certificate and private key don't match")?
+    };
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.max_early_data_size = 0;
 
@@ -133,13 +156,6 @@ async fn main() -> Result<()> {
     let data_dir = default_data_dir();
     let cert_path = env_path("AIRHAND_CERT", data_dir.join("cert.pem"));
     let key_path = env_path("AIRHAND_KEY", data_dir.join("key.pem"));
-    let db_path = match std::env::var("AIRHAND_DB") {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-        _ => cert_path
-            .parent()
-            .map(|d| d.join("airhand.db"))
-            .unwrap_or_else(|| PathBuf::from("airhand.db")),
-    };
     let names: Vec<String> = env_or("AIRHAND_CERT_NAMES", "airhand,localhost")
         .split(',')
         .map(|s| s.trim().to_string())
@@ -159,10 +175,6 @@ async fn main() -> Result<()> {
         "AIRHAND_MAX_CONNS_PER_IP",
         broker::Config::DEFAULT_MAX_CONNS_PER_IP,
     );
-    let new_codes_per_ip = number(
-        "AIRHAND_NEW_CODES_PER_IP",
-        broker::Config::DEFAULT_NEW_CODES_PER_IP,
-    );
     // 不低于每台被控端的会话数：不然同一个出口 IP 后面的人坐不满一台被控端
     let connects_per_minute = number(
         "AIRHAND_CONNECTS_PER_MINUTE",
@@ -175,6 +187,50 @@ async fn main() -> Result<()> {
         }
         _ => Some(broker::Config::DEFAULT_FILE_LIMIT),
     };
+    let relay_id = env_or("AIRHAND_RELAY_ID", "relay-1");
+    let relay_name = env_or("AIRHAND_RELAY_NAME", "airhand-relay");
+    let control_url = env_or("AIRHAND_CONTROL_URL", "https://127.0.0.1:38444");
+    let read_opt = |key: &str| -> Result<Option<String>> {
+        match std::env::var(key) {
+            Ok(v) if !v.trim().is_empty() => std::fs::read_to_string(v.trim())
+                .with_context(|| format!("can't read {key}: {}", v.trim()))
+                .map(Some),
+            _ => Ok(None),
+        }
+    };
+    let control_ca = read_opt("AIRHAND_CONTROL_CA")?;
+    let relay_cert = read_opt("AIRHAND_RELAY_CERT")?;
+    let relay_key = read_opt("AIRHAND_RELAY_KEY")?;
+    if control_url.starts_with("http://") {
+        warn!("AIRHAND_CONTROL_URL uses plain HTTP (test/dev only; production must use HTTPS mTLS)");
+    }
+    let control_http = HttpControl::new(
+        &control_url,
+        control_ca.as_deref(),
+        relay_cert.as_deref(),
+        relay_key.as_deref(),
+    )
+    .context("invalid control plane client configuration")?;
+    let control: Arc<dyn ControlClient> = Arc::new(control_http);
+    let mut bundle: Option<TrustBundle> = None;
+    for attempt in 1..=10 {
+        match control.trust_bundle().await {
+            Ok(b) => {
+                bundle = Some(b);
+                break;
+            }
+            Err(e) => {
+                warn!("fetching trust bundle failed (attempt {attempt}/10): {e:#}");
+                if attempt < 10 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+    let bundle = bundle.ok_or_else(|| anyhow!("can't fetch the trust bundle from the control plane"))?;
+    if bundle.device_ca_pem.trim().is_empty() {
+        bail!("the control plane trust bundle has no device CA");
+    }
 
     let cert = tls::load_or_generate(&cert_path, &key_path, &names)?;
     info!("Certificate SHA-256 fingerprint: {}", cert.fingerprint);
@@ -188,12 +244,17 @@ async fn main() -> Result<()> {
     let runtime = quinn::default_runtime().context("no async runtime")?;
     let endpoint = Endpoint::new(
         EndpointConfig::default(),
-        Some(server_config(cert.chain, cert.key)?),
+        Some(server_config(cert.chain, cert.key, Some(&bundle.device_ca_pem))?),
         socket,
         runtime,
     )
     .with_context(|| format!("can't listen on {listen}"))?;
-    info!("Airhand server started on udp://{listen}, up to {max_sessions} sessions per host");
+    info!(
+        relay_id = %relay_id,
+        control = %control_url,
+        trust_version = bundle.version,
+        "Airhand server started on udp://{listen}, up to {max_sessions} sessions per host"
+    );
     match file_limit {
         None => info!("clipboard files: no limit on what the relay carries"),
         Some(0) => info!("clipboard files: not relayed (direct connections only)"),
@@ -203,15 +264,114 @@ async fn main() -> Result<()> {
         ),
     }
 
-    let broker = broker::Broker::new(broker::Config {
-        max_sessions_per_host: max_sessions,
-        db: Some(db_path),
-        max_conns_per_ip,
-        new_codes_per_ip,
-        connects_per_minute,
-        file_limit,
-    })?;
+    let trust = Arc::new(TrustState::new(bundle));
+    let relay_endpoint = format!("udp://{listen}");
+    let broker = broker::Broker::new(
+        broker::Config {
+            max_sessions_per_host: max_sessions,
+            max_conns_per_ip,
+            connects_per_minute,
+            file_limit,
+            relay_id: relay_id.clone(),
+            relay_name: relay_name.clone(),
+            relay_endpoint: relay_endpoint.clone(),
+            require_mtls: true,
+        },
+        control.clone(),
+        trust.clone(),
+    );
+    if let Err(e) = control
+        .register_relay(RegisterRelayReq {
+            relay_id: relay_id.clone(),
+            name: relay_name.clone(),
+            endpoint: relay_endpoint,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        })
+        .await
+    {
+        warn!("relay registration with the control plane failed: {e:#}");
+    }
     tokio::spawn(broker.clone().janitor());
+    // 心跳与信任包刷新
+    {
+        let control = control.clone();
+        let trust = trust.clone();
+        let relay_id = relay_id.clone();
+        let version = env!("CARGO_PKG_VERSION").to_string();
+        let broker = broker.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let st = broker.stats();
+                let trust_version = trust.get().version;
+                match control
+                    .heartbeat(
+                        &relay_id,
+                        version.clone(),
+                        st.hosts as i64,
+                        st.sessions as i64,
+                        trust_version,
+                    )
+                    .await
+                {
+                    Ok(new_version)
+                        if new_version > trust_version || trust.needs_refresh() =>
+                    {
+                        match control.trust_bundle().await {
+                            Ok(b) => trust.update(b),
+                            Err(e) => warn!("refreshing trust bundle failed: {e:#}"),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!("heartbeat failed: {e:#}");
+                        if trust.needs_refresh()
+                            && let Ok(b) = control.trust_bundle().await
+                        {
+                            trust.update(b);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    // 控制面事件长轮询（审批结果、会话断开、设备吊销/停用）
+    {
+        let control = control.clone();
+        let trust = trust.clone();
+        let relay_id = relay_id.clone();
+        let broker = broker.clone();
+        tokio::spawn(async move {
+            let mut cursor = String::from("0");
+            loop {
+                match control.poll_events(&relay_id, &cursor, 25).await {
+                    Ok(resp) => {
+                        cursor = resp.cursor;
+                        let refresh_trust = resp.events.iter().any(|ev| {
+                            matches!(
+                                ev.get("type").and_then(|v| v.as_str()),
+                                Some("device.revoked" | "device.suspended" | "trust.updated")
+                            )
+                        });
+                        if refresh_trust {
+                            match control.trust_bundle().await {
+                                Ok(b) => trust.update(b),
+                                Err(e) => warn!("refreshing trust bundle failed: {e:#}"),
+                            }
+                        }
+                        for event in resp.events {
+                            broker.handle_control_event(event).await;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("control event poll failed: {e:#}");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        });
+    }
     {
         let broker = broker.clone();
         tokio::spawn(async move {
@@ -221,13 +381,11 @@ async fn main() -> Result<()> {
                 tick.tick().await;
                 let st = broker.stats();
                 info!(
-                    "status: {} host(s) online, {} session(s) ({} still starting), {} fixed control code(s), \
-                     {} retired control code(s), {} of clipboard files relayed since startup",
+                    "status: {} host(s) online, {} session(s) ({} still starting), \
+                     {} of clipboard files relayed since startup",
                     st.hosts,
                     st.sessions,
                     st.starting,
-                    st.fixed,
-                    st.retired,
                     format_size(broker.relayed_file_bytes())
                 );
             }
@@ -250,7 +408,6 @@ async fn main() -> Result<()> {
     }
     endpoint.close(VarInt::from_u32(0), b"server shutdown");
     let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
-    broker.flush_bindings().await;
     Ok(())
 }
 

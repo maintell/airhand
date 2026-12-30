@@ -74,15 +74,15 @@
     <string name="my_devices">我的设备</string>
     <string name="device_online">设备在线</string>
     <string name="device_offline">设备离线</string>
-    <string name="my_devices_empty">连接成功的设备会保存在这里，下次点一下就能连</string>
+    <string name="my_devices_empty">当前账号没有可连接的设备</string>
     <string name="device_waiting">对方不在线 · 上线后自动连接</string>
     <string name="device_waiting_tv">对方不在线 · 上线后自动连接（再按一次取消）</string>
     <string name="device_rename">重命名</string>
     <string name="device_auto_privacy">连接时自动开启防窥模式</string>
     <string name="device_auto_host_mute">连接时自动静音被控端</string>
-    <string name="copy_code">复制控制码</string>
+    <string name="copy_code">复制设备 ID</string>
     <string name="device_delete_title">删除设备？</string>
-    <string name="device_delete_text">从“我的设备”里删除“%1$s”。之后需要重新输入控制码才能连接。</string>
+    <string name="device_delete_text">从“我的设备”里移除“%1$s”。刷新设备列表后若该账号仍可访问会重新出现。</string>
     <string name="device_deleted">已删除</string>
     <string name="action_restart">重启</string>
     <string name="action_shutdown">关机</string>
@@ -98,7 +98,7 @@
     <!-- 共享本机 -->
     <string name="share_title">共享本机</string>
     <string name="share_intro_title">请他人远程协助</string>
-    <string name="share_intro_body">对方在 Airhand 输入控制码即可查看屏幕，首次连接还需配对码。请只把这两个码告诉信任的人。</string>
+    <string name="share_intro_body">开始共享后，已获授权的账号可以在 Airhand 的设备列表里看到并连接这台设备，查看它的屏幕和声音。</string>
     <string name="share_control_active">远程操作已开启，对方可以操作这台手机。</string>
     <string name="share_start">开始共享屏幕</string>
     <string name="share_cancelled">已取消，没有开始共享</string>
@@ -758,6 +758,10 @@
     <string name="problem_host_busy">对方当前连接的设备数已满</string>
     <string name="problem_server_timeout">服务器响应超时</string>
     <string name="problem_host_offline">对方已离线</string>
+    <string name="problem_approval_denied">管理员拒绝了本次连接审批</string>
+    <string name="problem_approval_expired">管理员审批已过期，请重新连接</string>
+    <string name="problem_host_denied">对方拒绝了本次连接</string>
+    <string name="problem_policy_denied">连接被安全策略拒绝</string>
     <string name="problem_host_key_changed">对方设备的身份和上次连接时不一样：可能是对方重装了 Airhand，也可能有人在冒充它。确认是对方重装之后，输入对方现在的配对码重新配对</string>
     <string name="problem_pairing_required">第一次连接这台设备，需要配对码：电脑在对方 Airhand 的主页上，手机在对方 Airhand 的“共享本机”页</string>
     <string name="problem_pairing_failed">配对码不对，请核对对方显示的配对码</string>
@@ -794,4 +798,42 @@
     <string name="tv_scale_fit">完整显示</string>
     <string name="tv_scale_fill">铺满（裁掉边缘）</string>
     <string name="tv_scale_stretch">拉伸全屏</string>
+
+    <!-- v11 设备与账号 -->
+    <string name="account_section">设备与账号</string>
+    <string name="account_control_url">控制面地址</string>
+    <string name="account_control_url_hint">https://host:38443</string>
+    <string name="account_ca">控制面 CA 证书</string>
+    <string name="account_ca_hint">控制面根 CA 的 PEM 证书；留空则使用系统根证书</string>
+    <string name="account_ca_none">使用系统根证书</string>
+    <string name="account_ca_set">已填写自定义 CA 证书</string>
+    <string name="account_device_name">设备名称</string>
+    <string name="account_register">注册本机设备</string>
+    <string name="account_register_again">重新注册</string>
+    <string name="account_register_again_text">重新注册会生成新的设备身份，旧证书随即失效。继续吗？</string>
+    <string name="account_register_hint">注册后需要管理员在控制面批准这台设备。</string>
+    <string name="account_registering">等待管理员批准…</string>
+    <string name="account_device_id">设备 ID</string>
+    <string name="account_status">账号</string>
+    <string name="account_login">登录账号</string>
+    <string name="account_login_required">登录控制面账号后获取可连接的设备</string>
+    <string name="account_session_expired">登录已过期，请重新登录</string>
+    <string name="account_email">邮箱</string>
+    <string name="account_password">密码</string>
+    <string name="account_logout">退出登录</string>
+    <string name="account_logout_text">退出本机账号登录？设备注册和证书会保留。</string>
+    <string name="account_logged_in">已登录：%1$s</string>
+    <string name="account_refresh">刷新</string>
+    <string name="account_waiting_approval">等待管理员批准…</string>
+    <string name="account_waiting_host">等待对方设备同意…</string>
+    <string name="account_setup_required">请在 设置 → 网络与设备 注册本机设备并登录账号</string>
+    <string name="account_no_devices">当前账号没有可连接的设备</string>
+    <string name="share_not_registered">共享前请先在 设置 → 网络与设备 注册设备并登录账号</string>
+    <string name="host_consent_title">允许远程连接？</string>
+    <string name="host_consent_text">%1$s（%2$s）请求连接本机。</string>
+    <string name="host_consent_accept">允许</string>
+    <string name="host_consent_deny">拒绝</string>
+    <string name="problem_not_enrolled">请先在 设置 → 网络与设备 注册本机设备</string>
+    <string name="problem_login_required">请先登录控制面账号</string>
+    <string name="problem_not_ready">等待控制面配置，请在 设置 → 网络与设备 点刷新</string>
 </resources>

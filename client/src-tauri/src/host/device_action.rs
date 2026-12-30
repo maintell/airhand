@@ -3,7 +3,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use airhand_proto::handshake::DeviceAction;
+use airhand_proto::intro::DeviceAction;
 use airhand_proto::session::DeviceActionStatus;
 use tokio::process::Command;
 use tracing::warn;

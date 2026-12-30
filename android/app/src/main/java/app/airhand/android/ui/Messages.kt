@@ -114,6 +114,13 @@ object Messages {
         "hostBusy" -> R.string.problem_host_busy
         "serverTimeout" -> R.string.problem_server_timeout
         "hostOffline" -> R.string.problem_host_offline
+        "approvalDenied" -> R.string.problem_approval_denied
+        "approvalExpired" -> R.string.problem_approval_expired
+        "hostDenied" -> R.string.problem_host_denied
+        "policyDenied" -> R.string.problem_policy_denied
+        "notEnrolled" -> R.string.problem_not_enrolled
+        "loginRequired" -> R.string.problem_login_required
+        "notReady" -> R.string.problem_not_ready
         "hostKeyChanged" -> R.string.problem_host_key_changed
         "pairingRequired" -> R.string.problem_pairing_required
         "pairingFailed" -> R.string.problem_pairing_failed

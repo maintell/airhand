@@ -22,12 +22,16 @@
 //!   （在 `web/` 里 `cargo run` 时正好是它；Docker 镜像里另有设置）
 //! * `RUST_LOG`                日志级别，默认 `info`
 
+mod agent;
 mod auth;
 mod console;
+mod control;
+mod enroll;
 mod http;
 mod identity;
 mod tls;
 mod trust;
+mod v11;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -53,6 +57,37 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info,quinn=warn,quinn_proto=warn".into()),
         )
         .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("enroll") {
+        return enroll::run(&args[1..]).await;
+    }
+    // 全局参数：--data（默认 /data，存在 device.json 即 v11 模式）、--web-root、--listen
+    let arg_value = |name: &str| -> Option<String> {
+        args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    };
+    let data_dir = std::path::PathBuf::from(
+        arg_value("--data").unwrap_or_else(|| "/data".to_string()),
+    );
+    let listen_addr: std::net::SocketAddr = arg_value("--listen")
+        .unwrap_or_else(|| "0.0.0.0:8080".to_string())
+        .parse()
+        .context("invalid --listen")?;
+    let web_root = std::path::PathBuf::from(arg_value("--web-root").unwrap_or_else(|| {
+        if std::path::Path::new("/app/index.html").is_file() {
+            "/app".into()
+        } else {
+            "../client/dist".into()
+        }
+    }));
+    if v11::is_v11(&data_dir) {
+        return v11::run(v11::V11Options {
+            data_dir,
+            web_root,
+            listen: listen_addr,
+        })
+        .await;
+    }
 
     let server = env_or("AIRHAND_SERVER", "127.0.0.1:4433");
     let fingerprint = env("AIRHAND_SERVER_FP").unwrap_or_default();

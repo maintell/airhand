@@ -14,6 +14,7 @@ minicbor = { version = "2", features = ["derive", "alloc", "std"] }
 # 这样它能编译成 wasm，解析对方数据的函数也都只吃字节，可以直接拿去 fuzz
 thiserror = "2"
 tracing = "0.1"
+sha2 = "0.10"
 
 [dev-dependencies]
 serde_json = "1"

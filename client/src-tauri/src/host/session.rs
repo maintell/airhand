@@ -24,7 +24,7 @@ use airhand_link::host::{
     resolve_view, serve,
 };
 use airhand_proto::MAX_STREAMS;
-use airhand_proto::handshake::{ExtensionPosition, ExtensionResolution, SessionMode};
+use airhand_proto::intro::{ExtensionPosition, ExtensionResolution, SessionMode};
 use airhand_proto::session::{
     ByeReason, CameraState, DisplayInfo, ExtensionState, HostHello, HostMsg, InputEvent, MicState,
     Notice, PrivacyState, QualitySettings, StreamView, stricter_short,
@@ -1167,6 +1167,8 @@ impl Platform for Desktop {
             return Ok(());
         }
         match req {
+            // Agent 工具许可由 airhand-link 的 host 会话层直接处理，不会到平台
+            Request::ToolPermit { .. } | Request::ToolRelease { .. } => {}
             Request::ViewOnly(on) => self.change_mode(on).await?,
             Request::Annotate { generation, action } => {
                 self.sync_annotations(false)?;

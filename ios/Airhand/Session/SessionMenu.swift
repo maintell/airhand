@@ -318,7 +318,7 @@ private struct QuickPage: View {
             HStack(spacing: 10) {
                 DeviceIcon(os: session.os, size: 40)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(session.hostName.isEmpty ? Code.format(session.code) : session.hostName)
+                    Text(session.hostName.isEmpty ? deviceDisplayCode(session.code) : session.hostName)
                         .font(.headline).lineLimit(1)
                     if session.phase == .live, let code = session.safety {
                         SafetyCodeButton(code: code, remote: session.os).id(code)
@@ -363,7 +363,7 @@ private struct QuickPage: View {
             if s.width > 0 { parts.append("\(s.width)×\(s.height)") }
             parts.append(s.direct ? L.t("path_direct") : L.t("path_relayed"))
         }
-        return parts.isEmpty ? (session.hostOs.isEmpty ? Code.format(session.code) : session.hostOs) : parts.joined(separator: " · ")
+        return parts.isEmpty ? (session.hostOs.isEmpty ? deviceDisplayCode(session.code) : session.hostOs) : parts.joined(separator: " · ")
     }
 
     // ── 常用操作 ──

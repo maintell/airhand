@@ -15,7 +15,7 @@ use airhand_proto::files::{
     valid_path,
 };
 use airhand_proto::framing::PREFIX;
-use airhand_proto::handshake::SEAL_OVERHEAD;
+use airhand_proto::intro::SEAL_OVERHEAD;
 use bytes::Bytes;
 use quinn::{SendStream, VarInt, WriteError};
 use tokio::sync::watch;

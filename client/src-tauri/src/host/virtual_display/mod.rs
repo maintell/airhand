@@ -82,7 +82,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use airhand_proto::handshake::{ExtensionPosition, ExtensionResolution};
+use airhand_proto::intro::{ExtensionPosition, ExtensionResolution};
 use airhand_proto::session::{ExtensionState, PrivacyState};
 use tokio::sync::watch;
 

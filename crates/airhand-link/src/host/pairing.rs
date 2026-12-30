@@ -1,4 +1,4 @@
-//! 被控端的配对（协议见 `airhand_proto::handshake` 的"配对"）：配对码、配对过的控制端、未成功尝试的预算。
+//! 被控端的配对（协议见 `airhand_proto::intro` 的"配对"）：配对码、配对过的控制端、未成功尝试的预算。
 //!
 //! 桌面版和 Android 共用这一份，保存在哪里由平台决定（[`PairingStore`]：桌面版写 config.toml，Android 交给 Kotlin）：
 //!
@@ -12,7 +12,7 @@
 
 use std::sync::Mutex;
 
-use airhand_proto::handshake::PublicKey;
+use airhand_proto::intro::PublicKey;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 

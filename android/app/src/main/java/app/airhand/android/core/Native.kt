@@ -20,6 +20,9 @@ object Native {
     /** 校验证书指纹：合法返回 null，否则返回原因（英文） */
     @JvmStatic external fun checkFingerprint(fp: String): String?
 
+    /** v11 设备账号命令（见 airhand_mobile::device::command）：阻塞调用，应在后台线程调用。 */
+    @JvmStatic external fun deviceCall(configJson: String, cmdJson: String): String
+
     // ── 控制端 ──
     @JvmStatic external fun ctlStart(configJson: String): Long
     @JvmStatic external fun ctlStop(handle: Long)

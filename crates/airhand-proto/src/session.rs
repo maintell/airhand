@@ -23,9 +23,9 @@
 //!
 //! # 会话开始
 //!
-//! 控制通道上先做端到端握手（见 [`crate::handshake`]）：双方确认对方的身份，校验会话版本一致，
+//! 控制通道上先做端到端握手（见 [`crate::intro`]）：双方确认对方的身份，校验会话版本一致，
 //! 被控端决定让不让这个控制端连（配对过的、输对了配对码的；只凭控制码进不来）。
-//! 画质设置和要不要声音在控制端的介绍里（[`crate::handshake::ControllerIntro`]），被控端一开始就按它建编码器，
+//! 画质设置和要不要声音在控制端的介绍里（[`crate::intro::ControllerIntro`]），被控端一开始就按它建编码器，
 //! 不用先按默认设置建一个、等设置到了再重建（硬件编码器初始化就要上百毫秒，还要多发一个关键帧）。
 //! 握手之后被控端马上发 [`HostMsg::Hello`]，之后开始发画面。
 //!
@@ -132,7 +132,7 @@
 //!   画面包头也带有路号。每一路独立编码、确认和恢复。
 //! * 控制端用 [`ControllerMsg::View`] 说看哪几个显示器（第 `i` 项是第 `i` 路），以及每一路按显示的大小要多大的画面
 //!   （[`StreamView::max_short`]，和画质设置里的短边上限取较严的）。开始时看哪几个在握手里
-//!   （[`crate::handshake::ControllerIntro::view`]，空的是只看主显示器）。被控端最多同时发 [`HostHello::streams`] 路
+//!   （[`crate::intro::ControllerIntro::view`]，空的是只看主显示器）。被控端最多同时发 [`HostHello::streams`] 路
 //!   （不超过 [`crate::MAX_STREAMS`]），多出来的、重复的、不存在的显示器不要。[`ControllerMsg::SelectDisplay`] 是只看一个
 //!   显示器的简便说法（这一路的大小只看画质设置）；
 //! * 被控端在 [`HostMsg::Displays`] 里告诉控制端现在每一路是哪个显示器（[`HostMsg::Displays::shown`]，显示器插拔时
@@ -170,7 +170,7 @@
 //!   之后有变化再发。不支持的被控端不发，控制端也就不显示这个开关；
 //! * 控制端用 [`ControllerMsg::Privacy`] 打开、关闭。开着是整台被控端的事：几个控制端看到的是同一个状态，
 //!   哪一个都能关；打开它的控制端都断开了，过一会儿（给它重连的时间）自动关闭；
-//! * 重连时控制端在握手的介绍里说要不要开着（[`crate::handshake::ControllerIntro::privacy`]）：被控端一开始就
+//! * 重连时控制端在握手的介绍里说要不要开着（[`crate::intro::ControllerIntro::privacy`]）：被控端一开始就
 //!   保持防窥，本机屏幕不会在重连的间隙露出来。
 //!
 //! # 远程终端
@@ -303,7 +303,7 @@ pub enum HostMsg {
         shared: bool,
         /// 独立扩展屏的位置；省略表示不支持调整位置。
         #[n(3)]
-        position: Option<crate::handshake::ExtensionPosition>,
+        position: Option<crate::intro::ExtensionPosition>,
     },
     /// 应用会话：选择时是可选窗口列表，选中后只报告该窗口。first_seq 是该窗口的首帧序号，
     /// 控制和视频通道独立到达，换窗口时不能把上一窗口的在途帧显示在新窗口里。
@@ -365,6 +365,16 @@ pub enum HostMsg {
     /// 普通桌面可主动创建一组虚拟屏。旧控制端跳过此消息，仍可使用原来的单屏设置。
     #[n(28)]
     VirtualLayout(#[n(0)] Option<VirtualLayoutStatus>),
+    /// 工具调用许可结果（回答 [`ControllerMsg::ToolPermit`]）
+    #[n(29)]
+    ToolResult {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        ok: bool,
+        #[n(2)]
+        error: Option<String>,
+    },
 }
 
 open_enum! {
@@ -402,7 +412,7 @@ pub struct VirtualDisplaySettings {
 
 impl VirtualDisplaySettings {
     pub fn valid(self) -> bool {
-        let size = crate::handshake::ExtensionResolution {
+        let size = crate::intro::ExtensionResolution {
             width: self.width,
             height: self.height,
         };
@@ -444,7 +454,7 @@ pub struct VirtualMonitor {
     #[n(0)]
     pub settings: VirtualDisplaySettings,
     #[n(1)]
-    pub position: crate::handshake::ExtensionPosition,
+    pub position: crate::intro::ExtensionPosition,
 }
 
 /// 空列表恢复自动补屏。限制整组的像素数，不能把单块 8K 的预算乘以屏幕数量。
@@ -697,6 +707,7 @@ impl HostMsg {
             | HostMsg::Direct(_)
             | HostMsg::MediaPath { .. }
             | HostMsg::PathReport(_)
+            | HostMsg::ToolResult { .. }
             | HostMsg::Mic { .. }
             | HostMsg::Camera { .. }
             | HostMsg::Annotation { .. }
@@ -1074,7 +1085,7 @@ pub enum ControllerMsg {
         #[cbor(n(1), with = "crate::cbor::open_vec")]
         events: Vec<InputEvent>,
     },
-    /// 画质设置变了（开始时的设置在握手里，见 [`crate::handshake::ControllerIntro`]）
+    /// 画质设置变了（开始时的设置在握手里，见 [`crate::intro::ControllerIntro`]）
     #[n(3)]
     Settings(#[n(0)] QualitySettings),
     /// 要一个关键帧。`after`：控制端收到的这一路的最后一帧的序号（还没收到过时为 0），被控端在这之后发过关键帧就不再编
@@ -1099,7 +1110,7 @@ pub enum ControllerMsg {
         #[n(0)]
         text: String,
     },
-    /// 开启/关闭声音传输（开始时开不开在握手里，见 [`crate::handshake::ControllerIntro`]）
+    /// 开启/关闭声音传输（开始时开不开在握手里，见 [`crate::intro::ControllerIntro`]）
     #[n(8)]
     Audio {
         #[n(0)]
@@ -1185,10 +1196,30 @@ pub enum ControllerMsg {
     },
     /// 只在独占的独立扩展屏报告了位置后发送。不会移动物理屏。
     #[n(23)]
-    PositionExtension(#[n(0)] crate::handshake::ExtensionPosition),
+    PositionExtension(#[n(0)] crate::intro::ExtensionPosition),
     /// 只在收到 VirtualLayout 能力后发。整体替换本轮布局，不改变防窥开关。
     #[n(24)]
     VirtualLayout(#[n(0)] Vec<VirtualMonitor>),
+    /// 工具调用许可申请（Agent 工具执行前）。被控端向控制面申请并校验 PermitToken 后回
+    /// [`HostMsg::ToolResult`]。
+    #[n(25)]
+    ToolPermit {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        tool: String,
+        /// Scope 位序号（0..=17）
+        #[n(2)]
+        scope: u32,
+        #[cbor(n(3), with = "minicbor::bytes")]
+        args_digest: [u8; 32],
+    },
+    /// 工具调用结束，释放该 scope 的活动许可。
+    #[n(26)]
+    ToolRelease {
+        #[n(0)]
+        scope: u32,
+    },
 }
 
 impl ControllerMsg {
@@ -1216,7 +1247,9 @@ impl ControllerMsg {
             | Self::PositionExtension(_)
             | Self::VirtualDisplay(_)
             | Self::VirtualLayout(_)
-            | Self::Terminal(_) => SessionLane::Control,
+            | Self::Terminal(_)
+            | Self::ToolPermit { .. }
+            | Self::ToolRelease { .. } => SessionLane::Control,
         }
     }
 }

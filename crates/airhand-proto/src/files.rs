@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use crate::SessionLane;
 use crate::cbor::open_enum;
 use crate::framing::PREFIX;
-use crate::handshake::SEAL_OVERHEAD;
+use crate::intro::SEAL_OVERHEAD;
 
 /// 位图以一个内存里的 PNG 文件公告；限制自动取回的大小（普通文件不受这个限制）。
 pub const MAX_CLIPBOARD_PNG: usize = 32 * 1024 * 1024;
@@ -316,11 +316,11 @@ mod tests {
     #[test]
     fn wire_size_counts_every_frame() {
         assert_eq!(wire_size(0), 4);
-        assert_eq!(wire_size(1), 4 + 28 + 1);
-        assert_eq!(wire_size(CHUNK as u64), 4 + 28 + CHUNK as u64);
-        assert_eq!(wire_size(CHUNK as u64 + 1), 4 + 2 * 28 + CHUNK as u64 + 1);
+        assert_eq!(wire_size(1), 4 + 12 + 1);
+        assert_eq!(wire_size(CHUNK as u64), 4 + 12 + CHUNK as u64);
+        assert_eq!(wire_size(CHUNK as u64 + 1), 4 + 2 * 12 + CHUNK as u64 + 1);
         let fifty = 50 << 20;
-        assert_eq!(wire_size(fifty), 4 + 200 * 28 + fifty);
+        assert_eq!(wire_size(fifty), 4 + 200 * 12 + fifty);
     }
 
     #[test]

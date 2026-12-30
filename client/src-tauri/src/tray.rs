@@ -1,8 +1,8 @@
 //! 系统托盘：图标和常用操作。完整设置、配对码、谁在控制本机都在主窗口里（见 `client/src/components/HomeView.tsx`、
 //! `SettingsView.tsx`）。
 //!
-//! * 第一行是本机的控制码（没连上服务器时是现在的状态），一眼看得到；
-//! * 打开 Airhand（Windows / Linux 上单击图标也是）、复制控制码；
+//! * 第一行是本机的设备身份/连接状态（未注册时提示去设备与账号设置），一眼看得到；
+//! * 打开 Airhand（Windows / Linux 上单击图标也是）；
 //! * 有人在控制本机时：谁在控制、一键全部断开；
 //! * 有要处理的事（macOS 没给权限、被控端服务没运行、配对暂停了）：一项"打开 Airhand 处理"；
 //! * 找到了新版本：一项"更新"；
@@ -141,7 +141,7 @@ fn host_known(st: &AppStatus) -> bool {
     st.service.is_none_or(|s| s.connected)
 }
 
-/// 菜单第一行：控制码，或者现在为什么没有
+/// 菜单第一行：本机设备身份/连接状态，或者现在为什么没有
 fn headline(st: &AppStatus) -> String {
     if !host_known(st) {
         return match st.service {
@@ -153,15 +153,23 @@ fn headline(st: &AppStatus) -> String {
             _ => tr!("被控端服务正在启动…", "Host service is starting…"),
         };
     }
-    match (&st.host.server, st.host.code) {
-        (ServerState::Connected, Some(code)) => {
-            let code = airhand_proto::format_code(code);
-            tr!("控制码  {code}", "Control code  {code}")
+    let Some(device) = crate::config::device_settings().filter(|d| d.ready()) else {
+        return tr!(
+            "尚未注册设备（设置 → 设备与账号）",
+            "Not enrolled (Settings → Device & account)"
+        );
+    };
+    match st.host.server {
+        ServerState::Connected => {
+            let name = if device.name.trim().is_empty() {
+                device.device_id.as_str()
+            } else {
+                device.name.as_str()
+            };
+            tr!("设备在线  {name}", "Device online  {name}")
         }
-        (ServerState::Connected, None) | (ServerState::Connecting, _) => {
-            tr!("正在连接服务器…", "Connecting to the server…")
-        }
-        (ServerState::Disconnected { .. }, _) => {
+        ServerState::Connecting => tr!("正在连接服务器…", "Connecting to the server…"),
+        ServerState::Disconnected { .. } => {
             tr!("未连接服务器", "Not connected to the server")
         }
     }
@@ -199,9 +207,6 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
         )?)?;
     }
     menu.append(&item(app, "open", tr!("打开 Airhand", "Open Airhand"))?)?;
-    if host_known(st) && st.host.server == ServerState::Connected && st.host.code.is_some() {
-        menu.append(&item(app, "copy_code", tr!("复制控制码", "Copy control code"))?)?;
-    }
     if controllers > 0 {
         menu.append(&item(
             app,

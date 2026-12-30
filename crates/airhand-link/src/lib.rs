@@ -79,7 +79,7 @@ mod tests {
         let server =
             quinn::Endpoint::server(server_config(&server_cert).unwrap(), localhost).unwrap();
         let client = quinn::Endpoint::client(localhost).unwrap();
-        let config = client_config(&client_cert, server_cert.fingerprint).unwrap();
+        let config = client_config(&client_cert, server_cert.fingerprint, None).unwrap();
         let connecting = client
             .connect_with(config, server.local_addr().unwrap(), SERVER_NAME)
             .unwrap();
@@ -172,7 +172,7 @@ mod tests {
             })
         };
         let client = endpoint(None);
-        let config = client_config(&client_cert, server_cert.fingerprint).unwrap();
+        let config = client_config(&client_cert, server_cert.fingerprint, None).unwrap();
         let connecting = client
             .connect_with(config, proxy_addr, SERVER_NAME)
             .unwrap();

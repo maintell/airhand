@@ -107,4 +107,16 @@ extension AppSettings {
             relays[i].remembered = learned
         }
     }
+
+    /// v11 中继首次连接记下的证书指纹（控制面没有下发固定指纹时）
+    var v11RelayTrust: Any {
+        guard let server = v11TrustServer, let fp = v11TrustFp, !fp.isEmpty else { return NSNull() }
+        return ["server": server, "fp": fp]
+    }
+
+    mutating func learnV11Trust(_ address: String, fp: String) {
+        guard let learned = Relay.normalizeFp(fp), !learned.isEmpty else { return }
+        v11TrustServer = address
+        v11TrustFp = learned
+    }
 }

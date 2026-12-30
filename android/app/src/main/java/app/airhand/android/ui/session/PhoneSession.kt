@@ -109,6 +109,7 @@ import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
 import app.airhand.android.core.ExtensionState
+import app.airhand.android.core.displayCode
 import app.airhand.android.core.GamepadSupport
 import app.airhand.android.core.MicState
 import app.airhand.android.core.OsKind
@@ -526,7 +527,7 @@ fun PhoneSession(
     if (confirmExit) {
         ConfirmDialog(
             title = stringResource(R.string.disconnect_title),
-            text = stringResource(R.string.disconnect_text, name.ifBlank { Code.format(session.code) }),
+            text = stringResource(R.string.disconnect_text, name.ifBlank { displayCode(session.code) }),
             confirm = stringResource(R.string.disconnect),
             destructive = true,
             onDismiss = { confirmExit = false },
@@ -652,7 +653,7 @@ private fun QuickControls(
         OsAvatar(hostOs, 40.dp)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
-            Text(name.ifBlank { Code.format(session.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(name.ifBlank { displayCode(session.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             safety?.let {
                 Text(
                     stringResource(R.string.session_safety, it),
@@ -677,7 +678,7 @@ private fun QuickControls(
         ).joinToString(" · ")
     }
     Text(
-        listOfNotNull(stream.ifEmpty { Code.format(session.code) }, connection,
+        listOfNotNull(stream.ifEmpty { displayCode(session.code) }, connection,
             stats?.route?.let { Messages.routeDetails(LocalContext.current, it) }).joinToString("\n"),
         Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
         style = MaterialTheme.typography.bodySmall,

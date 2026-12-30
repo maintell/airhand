@@ -8,24 +8,22 @@ One app (`ios/`) for iPhone and iPad, iOS / iPadOS 17 or later:
 |---|---|
 | **Remote** | **Control others**: view and operate computers or phones (same features as the Android phone app) |
 | **Share** | **Be viewed**: share this iPhone / iPad's screen and the sound it plays through the system screen broadcast. iOS doesn't let apps inject touches, so it's **view only** |
-| **Settings** | Server, device name, control code, default quality and input mode… |
+| **Settings** | Device & account, device name, default quality and input mode… |
 
 The UI follows the system language (Chinese / English), dark theme.
 
 ## Remote
 
-**Multiple servers**: configure the primary server under **Settings → Server**, then tap **Add server** and enter `host:port` and optionally a label and certificate fingerprint. Switch servers above the connection modes on **Remote**. Airhand remembers your selection and keeps devices and certificates separate, even when two servers use the same control code. Open sessions and reconnects keep their original server. **Share** always uses the primary server.
+**Device & account**: in **Settings → Device & account**, enter the control plane URL (for example `https://control.example:38443`) and control plane CA certificate (usually leave it empty to use system roots), then tap **Register device** and wait for an administrator to approve it in the control plane; after approval, sign in to the control plane account. The device certificate, private key, audit seed and account token live in `device-account.json` in the private App Group container. After signing in, tap **Refresh** to reload target devices; **Sign out** clears only the token and account info while keeping the device registration and certificate.
 
-Tap a server in Settings to edit it or remove an additional server. Close its sessions before changing the address or fingerprint or removing it. Stop sharing before editing the primary server. Removing a server clears its certificate record; saved devices reappear when you add the same address again.
+The control plane issues the target devices this account may connect to. Each target is identified by a device ID (UUID); there are no 6-digit control codes or pairing codes anymore.
 
-- Choose a connection type, then enter or paste a **6-digit control code**. The sixth digit starts the connection. Tap **Cancel** to stop it. If the field already contains a complete code, changing the mode won't retry it; tap **Connect** to try again. The remote screen opens once connected. Errors appear below the field.
-- **Pairing code**: the first connection to a device asks for the 6-digit pairing code it shows; afterwards it remembers this iPhone / iPad. If its identity changed (reinstalled, or impersonated) you pair again
-- **My devices**: devices you connect to are saved automatically. Tap a name to open **Control** (view only for iPhones and iPads). The mode above applies to codes you type or paste. Tap the terminal icon next to a computer for a shell. Tap **… More** or long-press the name for View only, Open terminal or Extend display, depending on the host OS. You can also rename a device, copy its code or remove it (with undo). If a device is offline, you can wait or cancel.
+- **My devices**: tap a name to open **Control** (view only for iPhones and iPads). Tap the terminal icon next to a computer for a shell. Tap **… More** or long-press the name for Control, View only, Open terminal or Extend display, depending on the host OS. You can also rename a device, copy its device ID or remove it (with undo). If a device is offline, you can wait or cancel.
+- **Waiting for approval / host consent**: on a first connection or when control plane policy requires it, the connection waits for **administrator approval** ("Waiting for administrator approval…") or **local user consent on the host** ("Waiting for the remote device to accept…"). The waiting state disappears once connected or when the attempt ends (denied, expired or cancelled).
 - **Start privacy mode when connecting**: long-press a Windows PC or Mac to turn this on. New control sessions request [privacy mode](usage.md#privacy-mode); view-only, terminal and extended display sessions don't. The host chooses the method and can refuse the request. Check that privacy mode is on before working.
 - **Mute host speakers when connecting**: long-press a computer to turn this on. New control sessions request [host mute](usage.md#mute-host-speakers) once the host reports support. Playback on your iPhone or iPad is unaffected.
-- **Links**: `airhand://connect/123456?pairing=654321` connects with one tap (`pairing` is optional)
 - **View only**: choose this before connecting, or toggle it in the session menu. Watch and listen, adjust quality or switch displays without sending input or syncing the clipboard. You can't resume control if the host allows viewing only or is an iPhone or iPad.
-- **Terminal**: select this before entering a code, or tap the terminal icon next to a saved device to open a command line without streaming the screen. The filled button shows what a completed code opens. See [Remote terminal](usage.md#remote-terminal) for the key bar, gestures and copying
+- **Terminal**: tap the terminal icon next to a saved device, or choose **Open terminal** under **… More**, to open a command line without streaming the screen. See [Remote terminal](usage.md#remote-terminal) for the key bar, gestures and copying
 - **[Extend display](usage.md#wireless-second-display)**: use native pixels, scaled landscape or portrait presets, or a custom width and height. Choose **Left**, **Right**, **Above** or **Below** under **Second display position** on the connection page or in the session menu. Under **Second display orientation** in the session menu, switch between landscape and portrait or select **Auto-rotate**.
 
 ### Remote screen
@@ -97,9 +95,9 @@ Gamepads connected to the iPhone / iPad (Xbox, PlayStation, Switch Pro, MFi) are
 
 Tap **Start sharing the screen** on the Share page and choose “Start Broadcast” in the system sheet. Then:
 
-- The **control code** (fixed until you change it) and **pairing code** are shown large, with copy and share
+- The device's **name and device ID** are shown; its identity is established by the device certificate registered with the control plane
 - A **notification** appears when a device connects (who, from which IP, safety code); “Viewing this device” lists them, with **Disconnect all**
-- Pairing code, forgetting paired devices and changing the control code work like on computers and Android
+- If control plane policy requires local consent, an **Allow remote connection?** dialog appears on any page showing the requester's name and IP with **Allow** / **Deny**; timing out counts as a denial
 - Viewers can only **watch** (iOS doesn't allow injecting touches) and hear what this device plays (never the microphone); controllers show “view only”
 - Landscape screens are rotated upright; a still screen isn't encoded, with a few refinement frames for sharp text
 - Sharing runs in the system **broadcast upload extension**, so it keeps going in other apps (red recording indicator in the status bar). Stop it from the Share page or the red indicator
@@ -112,7 +110,7 @@ iOS doesn't let apps install updates themselves, and the released IPA has no rea
 
 ## Data
 
-Settings, saved devices, the end-to-end identity, control code, pairing state and game layouts live in the App Group (`group.app.airhand.ios`) container, readable only by Airhand and its broadcast extension, not backed up, deleted with the app. Received files are in the app's Documents/Airhand (visible in Files). Logs go to the system log (subsystem `app.airhand`).
+Settings, the device account (`device-account.json`: device certificate, private key, audit seed, token and cached target devices), saved devices, the end-to-end identity and game layouts live in the App Group (`group.app.airhand.ios`) container, readable only by Airhand and its broadcast extension, not backed up, deleted with the app. Received files are in the app's Documents/Airhand (visible in Files). Logs go to the system log (subsystem `app.airhand`).
 
 ## Building
 

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use airhand_proto::handshake::PublicKey;
+use airhand_proto::intro::PublicKey;
 use airhand_proto::session::HostMsg;
 use airhand_proto::terminal::{
     AvailableTerm, CHUNK, KEEP, MAX_TERMINALS, Resume, TermError, TermEvent, TermRequest, TermSize,

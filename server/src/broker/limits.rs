@@ -1,7 +1,6 @@
-//! 限速：每个来源的连接数、猜错控制码的次数、新分配的控制码、向同一台被控端发起的会话，以及每台被控端同时有几个会话。
+//! 限速：每个来源的连接数、向同一台被控端发起会话的频率、每台被控端同时有几个会话。
 //!
-//! "来源"按网络算，不按单个地址：IPv6 按 /64（[`limiter_key`]），新分配控制码按 /48（[`registration_key`]），
-//! 换个地址绕不过去。
+//! "来源"按网络算，不按单个地址：IPv6 按 /64（[`limiter_key`]），换个地址绕不过去。
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -13,15 +12,10 @@ use std::time::{Duration, Instant};
 use super::Broker;
 use super::lock::{Rank, Ranked};
 
-/// 失败尝试统计窗口与上限（防暴力猜码）。
-pub(super) const FAIL_WINDOW: Duration = Duration::from_secs(10 * 60);
-pub(super) const FAIL_LIMIT: usize = 20;
-
-/// 新分配控制码的统计窗口（上限见 [`super::Config::new_codes_per_ip`]）
-pub(super) const NEW_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
-
 /// 同一个来源向同一台被控端发起会话的统计窗口（上限见 [`super::Config::connects_per_minute`]）
 pub(super) const CONNECT_WINDOW: Duration = Duration::from_secs(60);
+/// 审计批次上报统计窗口（见设计文档：每连接 ≤ 100 批/分钟）
+pub(super) const AUDIT_WINDOW: Duration = Duration::from_secs(60);
 
 /// 会话槽位，Drop 时自动归还。
 pub(super) struct SlotGuard(Arc<AtomicUsize>);
@@ -59,7 +53,7 @@ impl Drop for ConnSlot<'_> {
     }
 }
 
-/// 按来源统计一段时间内发生了几次（猜错的次数、新分配的控制码；向同一台被控端发起的会话按来源和控制码一起算）
+/// 按 key 统计一段时间内发生了几次
 pub(super) struct Limiter<K = IpAddr> {
     window: Duration,
     hits: Ranked<HashMap<K, VecDeque<Instant>>>,
@@ -73,10 +67,10 @@ impl<K: Hash + Eq> Limiter<K> {
         }
     }
 
-    pub(super) fn count(&self, key: K) -> usize {
+    pub(super) fn count(&self, key: &K) -> usize {
         let now = Instant::now();
         let mut hits = self.hits.lock();
-        let Some(v) = hits.get_mut(&key) else {
+        let Some(v) = hits.get_mut(key) else {
             return 0;
         };
         while v.front().is_some_and(|t| now - *t >= self.window) {
@@ -101,19 +95,6 @@ impl<K: Hash + Eq> Limiter<K> {
             }
             !v.is_empty()
         });
-    }
-}
-
-/// 新分配控制码的限量按这个来源统计：IPv6 按 /48 归并（一个用户手里通常有一整个 /56 或 /48，
-/// 按 /64 算的话换个子网就绕过去了；正常使用时新分配控制码很少，归并得粗一点也不会误伤）
-pub(super) fn registration_key(ip: IpAddr) -> IpAddr {
-    match limiter_key(ip) {
-        IpAddr::V6(v6) => {
-            let mut seg = v6.segments();
-            seg[3..].fill(0);
-            IpAddr::V6(seg.into())
-        }
-        v4 => v4,
     }
 }
 
@@ -145,13 +126,5 @@ impl Broker {
             conns: &self.conns,
             key,
         })
-    }
-
-    pub(super) fn failure_count(&self, ip: IpAddr) -> usize {
-        self.failures.count(ip)
-    }
-
-    pub(super) fn record_failure(&self, ip: IpAddr) {
-        self.failures.hit(ip);
     }
 }

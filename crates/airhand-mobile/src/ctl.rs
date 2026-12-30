@@ -15,13 +15,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_link::controller::{
-    Command, ConnectOptions, ControllerService, Frontend, HostOnline, TerminalResume,
+    Command, ConnectOptions, ControllerService, Frontend, HostOnline, SessionEvent, SessionUi,
+    TerminalResume, UiClosed,
 };
 use airhand_link::net::{MemoryTrust, Report, TrustStore, format_fingerprint, parse_fingerprint};
 use airhand_link::secure::{Identity, hex, unhex32};
 use airhand_link::{LinkConfig, Problem, ServerState};
-use airhand_proto::handshake::DeviceAction;
-use airhand_proto::signal::{ResumeToken, WatchedDevice};
+use airhand_proto::intro::DeviceAction;
+use airhand_proto::signal::ResumeToken;
 use airhand_proto::terminal::TermSize;
 use anyhow::Result;
 use serde::Deserialize;
@@ -35,6 +36,7 @@ use crate::session_queue::SessionQueue;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkSettings {
+    #[serde(default)]
     pub server: String,
     /// 设置里填的证书指纹；空字符串表示第一次连上时记下（见 `airhand_link::net`）
     #[serde(default)]
@@ -50,6 +52,15 @@ pub struct LinkSettings {
     /// 没有时生成一个，用 [`IDENTITY_EVENT`] 交给 Kotlin 保存。做被控端和做控制端用的是同一个
     #[serde(default)]
     pub identity: Option<String>,
+    /// v11 控制面设备身份与运行时配置；没有注册时保持默认（deviceId 为空），走旧版兼容路径
+    #[serde(default)]
+    pub device: crate::device::DeviceSettings,
+}
+
+impl LinkSettings {
+    pub fn v11(&self) -> bool {
+        !self.device.device_id.trim().is_empty()
+    }
 }
 
 /// 本机还没有身份、刚生成了一个：`{"type":"identity","key":"64 位十六进制的私钥"}`，
@@ -108,17 +119,73 @@ impl LinkSettings {
             Some((server, fp)) => MemoryTrust::with(server, Some(fp)),
             None => MemoryTrust::default(),
         };
+        let store = Arc::new(EventTrust { mem, events });
+        let dev = &self.device;
+        if self.v11() {
+            let tenant = crate::device::parse_uuid16(&dev.tenant_id)
+                .ok_or_else(|| anyhow::anyhow!("invalid device tenantId"))?;
+            let device = crate::device::parse_uuid16(&dev.device_id)
+                .ok_or_else(|| anyhow::anyhow!("invalid deviceId"))?;
+            let grant = crate::device::parse_grant_key(&dev.grant_public_key)
+                .ok_or_else(|| anyhow::anyhow!("missing or invalid grantPublicKey"))?;
+            let relay = !dev.relay_endpoint.trim().is_empty();
+            let server = if relay {
+                dev.relay_endpoint.trim()
+            } else {
+                self.server.trim()
+            };
+            let fingerprint = if relay {
+                dev.relay_fingerprint.trim()
+            } else {
+                self.fingerprint.trim()
+            };
+            let mut cfg =
+                LinkConfig::new(server, fingerprint, self.name.clone(), self.os.clone())?
+                    .with_store(store);
+            cfg = cfg.with_auth(
+                tenant,
+                device,
+                dev.access_token
+                    .clone()
+                    .filter(|t| !t.trim().is_empty()),
+                grant,
+            );
+            if !dev.client_cert_pem.trim().is_empty() && !dev.client_key_pem.trim().is_empty() {
+                cfg = cfg.with_client_cert(
+                    dev.client_cert_pem.clone(),
+                    dev.client_key_pem.clone(),
+                );
+            }
+            if !dev.device_ca_pem.trim().is_empty() {
+                cfg = cfg.with_device_ca(dev.device_ca_pem.clone());
+            }
+            if let Some(seed) = crate::device::parse_hex32(&dev.audit_seed) {
+                cfg = cfg.with_audit_key(seed);
+            }
+            return Ok(cfg);
+        }
         Ok(LinkConfig::new(
             self.server.trim(),
             &self.fingerprint,
             self.name.clone(),
             self.os.clone(),
         )?
-        .with_store(Arc::new(EventTrust { mem, events })))
+        .with_store(store))
     }
 }
 
-/// Kotlin 发来的命令
+/// 界面订阅在线状态的设备项：v10 六位控制码 + 重连凭证，或 v11 设备 UUID
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum WatchedDevice {
+    Legacy { code: u32, resume: ResumeToken },
+    V11 {
+        #[serde(rename = "deviceId")]
+        device_id: String,
+    },
+}
+
+/// Kotlin/Swift 发来的命令
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Cmd {
@@ -165,6 +232,8 @@ pub struct Ctl {
     svc: ControllerService,
     events: Arc<Queue<String>>,
     sessions: Mutex<HashMap<u32, Arc<SessionQueue>>>,
+    /// v11 连接会推送等待审批/主机同意事件，结束时需要 `connectSettled` 清掉覆盖层
+    v11: bool,
 }
 
 impl Ctl {
@@ -176,8 +245,11 @@ impl Ctl {
             ev.push(json!({ "type": "server", "state": s }).to_string());
         });
         let ev = events.clone();
-        let host_online: HostOnline = Arc::new(move |code: u32| {
-            ev.push(json!({ "type": "hostOnline", "code": code }).to_string());
+        let host_online: HostOnline = Arc::new(move |device_id: [u8; 16]| {
+            ev.push(
+                json!({ "type": "hostOnline", "deviceId": crate::device::format_uuid16(&device_id) })
+                    .to_string(),
+            );
         });
         let identity = cfg.identity(&events);
         let svc =
@@ -186,6 +258,7 @@ impl Ctl {
             svc,
             events,
             sessions: Mutex::default(),
+            v11: cfg.v11(),
         }))
     }
 
@@ -226,15 +299,54 @@ impl Ctl {
                 devices,
             } => {
                 let events = self.events.clone();
+                let v11 = devices
+                    .iter()
+                    .any(|d| matches!(d, WatchedDevice::V11 { .. }));
+                let mut ids: Vec<[u8; 16]> = Vec::with_capacity(devices.len());
+                for d in &devices {
+                    match d {
+                        WatchedDevice::Legacy { code, .. } => {
+                            let mut id = [0u8; 16];
+                            id[..4].copy_from_slice(&code.to_le_bytes());
+                            ids.push(id);
+                        }
+                        WatchedDevice::V11 { device_id } => {
+                            let Some(id) = crate::device::parse_uuid16(device_id) else {
+                                return err(Problem::failed("invalid deviceId"));
+                            };
+                            ids.push(id);
+                        }
+                    }
+                }
                 self.svc
-                    .watch_devices(generation, devices, move |snapshot| {
-                        events.push(
-                            json!({
-                                "type": "devicePresence", "generation": snapshot.generation,
-                                "online": snapshot.online, "offline": snapshot.offline,
-                            })
-                            .to_string(),
-                        );
+                    .watch_devices(generation, ids, move |snapshot| {
+                        if v11 {
+                            let to_json = |id: &[u8; 16]| json!(crate::device::format_uuid16(id));
+                            let online: Vec<_> = snapshot.online.iter().map(to_json).collect();
+                            let offline: Vec<_> = snapshot.offline.iter().map(to_json).collect();
+                            events.push(
+                                json!({
+                                    "type": "devicePresence", "generation": snapshot.generation,
+                                    "online": online, "offline": offline,
+                                })
+                                .to_string(),
+                            );
+                        } else {
+                            let to_code = |id: &[u8; 16]| {
+                                u32::from_le_bytes([id[0], id[1], id[2], id[3]])
+                            };
+                            let online: Vec<u32> =
+                                snapshot.online.iter().map(to_code).collect();
+                            let offline: Vec<u32> =
+                                snapshot.offline.iter().map(to_code).collect();
+                            events.push(
+                                json!({
+                                    "type": "devicePresence", "generation": snapshot.generation,
+                                    "online": online, "offline": offline,
+                                })
+                                .to_string(),
+                            );
+                        }
                     })
             }
             Cmd::Connect { code, opts } => return self.connect(&code, opts),
@@ -307,10 +419,16 @@ impl Ctl {
 
     fn connect(&self, code: &str, opts: ConnectOptions) -> String {
         let queue = Arc::new(SessionQueue::default());
-        let result = rt().block_on(
-            self.svc
-                .connect(code, opts, queue.clone(), Frontend::Browser),
-        );
+        let ui: Arc<dyn SessionUi> = Arc::new(ConnectUi {
+            queue: queue.clone(),
+            events: self.events.clone(),
+            target: code.to_string(),
+        });
+        let result = rt().block_on(self.svc.connect(code, opts, ui, Frontend::Browser));
+        if self.v11 {
+            self.events
+                .push(json!({ "type": "connectSettled", "deviceId": code }).to_string());
+        }
         match result {
             Ok(info) => {
                 self.sessions.lock().unwrap().insert(info.sid, queue);
@@ -318,6 +436,42 @@ impl Ctl {
             }
             Err(p) => err(p),
         }
+    }
+}
+
+/// 连接建立前的会话界面：把 v11 等待管理员审批 / 等待被控端同意通过事件队列交给界面，
+/// 会话数据仍进这个会话的 [`SessionQueue`]。
+struct ConnectUi {
+    queue: Arc<SessionQueue>,
+    events: Arc<Queue<String>>,
+    target: String,
+}
+
+impl SessionUi for ConnectUi {
+    fn connect_pending(&self, approval_id: &[u8; 16], expires_at_ms: u64) {
+        self.events.push(
+            json!({
+                "type": "connectPending",
+                "deviceId": self.target,
+                "approvalId": hex(approval_id),
+                "expiresAtMs": expires_at_ms,
+            })
+            .to_string(),
+        );
+    }
+
+    fn host_consent_pending(&self) {
+        self.events.push(
+            json!({ "type": "hostConsentPending", "deviceId": self.target }).to_string(),
+        );
+    }
+
+    fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed> {
+        self.queue.packet(packet)
+    }
+
+    fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
+        self.queue.event(event)
     }
 }
 
@@ -376,10 +530,22 @@ mod tests {
         assert!(
             matches!(serde_json::from_value::<Cmd>(cmd.clone()).unwrap(),
             Cmd::WatchDevices { generation: 9, devices }
-            if devices == [WatchedDevice { code: 123456, resume: [7; 16] }])
+            if matches!(devices.as_slice(), [WatchedDevice::Legacy { code: 123456, resume }] if *resume == [7; 16]))
         );
         cmd["devices"][0]["resume"] = json!(null);
         assert!(serde_json::from_value::<Cmd>(cmd).is_err());
+        // v11：按设备 UUID 订阅，不需要重连凭证
+        let cmd: Cmd = serde_json::from_value(json!({
+            "cmd": "watchDevices", "generation": 10,
+            "devices": [{"deviceId": "01a2bc92-d08a-7e05-8b3c-3e5fd8480c5f"}],
+        }))
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Cmd::WatchDevices { generation: 10, devices }
+                if matches!(devices.as_slice(), [WatchedDevice::V11 { device_id }]
+                    if device_id == "01a2bc92-d08a-7e05-8b3c-3e5fd8480c5f")
+        ));
     }
 
     #[test]
@@ -411,8 +577,56 @@ mod tests {
             name: String::new(),
             os: String::new(),
             identity: None,
+            device: Default::default(),
         };
         assert!(cfg.link(Arc::new(Queue::new(4))).is_err());
+    }
+
+    #[test]
+    fn v11_link_settings_carry_device_identity() {
+        let mut device = crate::device::DeviceSettings {
+            control_url: "https://control.example:38443".into(),
+            tenant_id: "01a2bc7b-510b-71d0-ad28-657c1e478ae5".into(),
+            device_id: "01a2bc92-d08a-7e05-8b3c-3e5fd8480c5f".into(),
+            relay_endpoint: "relay.example:34434".into(),
+            relay_fingerprint: "ab".repeat(32),
+            grant_public_key: "cd".repeat(32),
+            device_ca_pem: "DEVICE-CA".into(),
+            client_cert_pem: "CERT".into(),
+            client_key_pem: "KEY".into(),
+            audit_seed: "ef".repeat(32),
+            access_token: Some("jwt".into()),
+            ..Default::default()
+        };
+        let cfg: LinkSettings = serde_json::from_value(json!({
+            "name": "Pixel",
+            "os": "Android 15",
+            "device": device,
+        }))
+        .unwrap();
+        let link = cfg.link(Arc::new(Queue::new(4))).unwrap();
+        assert_eq!(link.server, "relay.example:34434");
+        assert_eq!(link.device_id, [0x01, 0xa2, 0xbc, 0x92, 0xd0, 0x8a, 0x7e, 0x05, 0x8b, 0x3c, 0x3e, 0x5f, 0xd8, 0x48, 0x0c, 0x5f]);
+        assert_eq!(link.user_token.as_deref(), Some("jwt"));
+        assert_eq!(link.client_cert_pem.as_deref(), Some("CERT"));
+        assert_eq!(link.client_key_pem.as_deref(), Some("KEY"));
+        assert_eq!(link.device_ca_pem.as_deref(), Some("DEVICE-CA"));
+        assert_eq!(link.grant_public_key, Some([0xcd; 32]));
+        assert_eq!(link.audit_key, Some([0xef; 32]));
+        assert!(cfg.v11());
+        // 没有设备身份的旧配置仍按旧方式建链路
+        device.device_id.clear();
+        let old = LinkSettings {
+            server: "127.0.0.1:4433".into(),
+            fingerprint: String::new(),
+            trust: None,
+            name: String::new(),
+            os: String::new(),
+            identity: None,
+            device,
+        };
+        assert!(!old.v11());
+        assert_eq!(old.link(Arc::new(Queue::new(4))).unwrap().server, "127.0.0.1:4433");
     }
 
     /// 第一次连上时记下的指纹：Kotlin 传回来的按服务器地址认，新记下的作为事件交给 Kotlin
@@ -453,6 +667,7 @@ mod tests {
             name: "test".into(),
             os: "test".into(),
             identity: Some("11".repeat(32)),
+            device: Default::default(),
         })
         .unwrap();
         let r: serde_json::Value = serde_json::from_str(&ctl.call(

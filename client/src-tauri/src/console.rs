@@ -206,9 +206,10 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
         links.borrow_and_update().clone()
     };
     let choice = config::ServerChoice::of(&link);
-    let mut info = crate::app_info();
-    info.server.clone_from(&choice.server);
-    info.pinned = link.pinned();
+    let mut cfg = (*link).clone();
+    cfg.user_token = crate::device::auth_token();
+    let link = Arc::new(cfg);
+    let info = crate::app_info();
     let setup = Setup {
         link,
         identity,
@@ -225,6 +226,7 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
             codec: airhand_proto::session::Codec::Riv,
             open: riv_decoder,
         }),
+        user_token: Some(crate::device::watch_auth()),
     };
     let socket = ws
         .with(|m| future::ready(Ok::<_, tungstenite::Error>(to_tungstenite(m))))

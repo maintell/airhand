@@ -1,6 +1,6 @@
 //! 会话通道的流头、编号和传输策略。中转和直连使用同一格式，负载由会话端到端加密。
 
-use crate::{MAX_BULK_MSG, MAX_CONTROL_MSG, files, handshake, media};
+use crate::{MAX_BULK_MSG, MAX_CONTROL_MSG, files, intro, media};
 
 /// 一个会话最多同时有这么多路画面（每个显示器一路，见 [`crate::session`]）。
 pub const MAX_STREAMS: u8 = 4;
@@ -53,8 +53,8 @@ impl SessionLane {
         match self {
             Self::Control => MAX_CONTROL_MSG,
             Self::Bulk => MAX_BULK_MSG,
-            Self::Video(_) => media::MAX_VIDEO_PACKET + handshake::SEAL_OVERHEAD,
-            Self::File => files::CHUNK + handshake::SEAL_OVERHEAD,
+            Self::Video(_) => media::MAX_VIDEO_PACKET + intro::SEAL_OVERHEAD,
+            Self::File => files::CHUNK + intro::SEAL_OVERHEAD,
         }
     }
 

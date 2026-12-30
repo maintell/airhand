@@ -58,6 +58,8 @@ enum SharedStore {
     static let hostLiveFile = "host-live.json"
     /// App 发给广播扩展的命令
     static let hostCommandFile = "host-command.json"
+    /// v11 控制面设备身份与账号（证书、私钥、令牌、目标设备缓存）
+    static let deviceAccountFile = "device-account.json"
 }
 
 /// 设置（App 和扩展都读；只有 App 写）
@@ -68,6 +70,9 @@ struct AppSettings: Codable, Equatable {
     /// 第一次连上服务器时记下的证书指纹（指纹留空时）
     var trustServer: String? = nil
     var trustFp: String? = nil
+    /// v11 控制面下发的中继首次连接时记下的证书指纹
+    var v11TrustServer: String? = nil
+    var v11TrustFp: String? = nil
     var relays: [Relay] = []
     /// 远程页选中的额外服务器；空表示主服务器。
     var selectedServer = ""
@@ -106,6 +111,8 @@ struct AppSettings: Codable, Equatable {
         fingerprint = (try? c.decode(String.self, forKey: .fingerprint)) ?? d.fingerprint
         trustServer = try? c.decode(String.self, forKey: .trustServer)
         trustFp = try? c.decode(String.self, forKey: .trustFp)
+        v11TrustServer = try? c.decode(String.self, forKey: .v11TrustServer)
+        v11TrustFp = try? c.decode(String.self, forKey: .v11TrustFp)
         relays = Relay.validated((try? c.decode([Relay].self, forKey: .relays)) ?? [], primary: server)
         let selected = try? c.decode(String.self, forKey: .selectedServer)
         selectedServer = relays.first { $0.server == selected }?.server ?? ""
@@ -184,6 +191,17 @@ struct HostLive: Codable, Equatable {
         var ip: String
         var safety: String
         var justPaired: Bool
+        var viewOnly: Bool? = nil
+    }
+
+    /// v11 等待本机用户回答的主机同意请求
+    struct Consent: Codable, Equatable {
+        var sessionId: String
+        var name: String
+        var ip: String
+        var deviceId: String
+        var scopes: Int
+        var deadlineMs: Int64
     }
 
     var running = false
@@ -200,6 +218,9 @@ struct HostLive: Codable, Equatable {
     var watching = false
     var audioActive = false
     var audioFailure: String? = nil
+    /// v11 控制面签发的设备 ID（没有控制码）
+    var deviceId: String? = nil
+    var consent: Consent? = nil
 
     var isLive: Bool { running && Date().timeIntervalSince1970 - updated < 6 }
 
@@ -210,11 +231,16 @@ struct HostLive: Codable, Equatable {
 /// App 发给广播扩展的命令
 struct HostCommand: Codable {
     var id: String
-    /// kickAll / newCode / newPairingCode / forgetPaired / stop
+    /// kickAll / newCode / newPairingCode / forgetPaired / consent / stop
     var op: String
+    var sessionId: String? = nil
+    var accept: Bool? = nil
 
-    static func send(_ op: String) {
-        SharedStore.write(SharedStore.hostCommandFile, HostCommand(id: UUID().uuidString, op: op))
+    static func send(_ op: String, sessionId: String? = nil, accept: Bool? = nil) {
+        var c = HostCommand(id: UUID().uuidString, op: op)
+        c.sessionId = sessionId
+        c.accept = accept
+        SharedStore.write(SharedStore.hostCommandFile, c)
         IPC.post(IPC.hostCommand)
     }
 }

@@ -48,7 +48,7 @@ pub fn encode<T: Encode<()>>(msg: &T) -> Vec<u8> {
     encode_with_spare(msg, 0)
 }
 
-/// 同 [`encode`]，多留 `spare` 字节的容量：加密时在后面追加标签和计数（[`crate::handshake::SEAL_OVERHEAD`]）不用重新分配
+/// 同 [`encode`]，多留 `spare` 字节的容量：加密时在后面追加标签和计数（[`crate::intro::SEAL_OVERHEAD`]）不用重新分配
 pub fn encode_with_spare<T: Encode<()>>(msg: &T, spare: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64 + spare);
     append_msg(&mut buf, msg);
@@ -343,36 +343,40 @@ mod tests {
     #[test]
     fn signal_roundtrip() {
         let token = [7u8; 16];
-        let reclaim = Reclaim {
-            code: 123_456,
-            secret: [5; 16],
-        };
         let client = vec![
+            ClientMsg::Register,
+            ClientMsg::Authenticate {
+                user_token: "a.b.c".into(),
+            },
             ClientMsg::Connect {
                 req_id: 4,
-                code: 123_456,
-                resume: Some(token),
-                init: vec![1, 2, 3],
+                target_device_id: token,
+                requested_scopes: 3,
             },
             ClientMsg::Connect {
                 req_id: 5,
-                code: 654_321,
-                resume: None,
-                init: vec![],
+                target_device_id: [8; 16],
+                requested_scopes: 1,
             },
-            ClientMsg::Rekey { secret: [6; 16] },
+            ClientMsg::IncomingDecision {
+                session_id: 9,
+                accept: true,
+                reason: None,
+            },
             ClientMsg::WatchDevices {
                 generation: 7,
-                devices: vec![WatchedDevice {
-                    code: 123_456,
-                    resume: token,
-                }],
+                device_ids: vec![token],
             },
-            ClientMsg::Release,
-            ClientMsg::Register {
-                reclaim: Some(reclaim),
-                keep: false,
-                rekey: true,
+            ClientMsg::AuditBatch {
+                batch_id: 1,
+                events: vec![vec![1, 2, 3]],
+            },
+            ClientMsg::PermitRequest {
+                req_id: 2,
+                session_id: 9,
+                tool: "airhand_exec".into(),
+                scope: 17,
+                args_digest: [3; 32],
             },
         ];
         for m in client {
@@ -382,45 +386,53 @@ mod tests {
         }
         let peer = |ip: &str| Peer {
             name: "PC".into(),
+            device_id: [9; 16],
             ip: ip.parse().unwrap(),
         };
         for m in [
-            ServerMsg::connect_result(
-                5,
-                Ok(SessionGrant {
-                    session_id: 1,
-                    host_name: "PC".into(),
-                    host_os: "Windows".into(),
-                    resume: token,
-                    observed: "203.0.113.9:50000".parse().unwrap(),
-                }),
-            ),
+            ServerMsg::Registered,
+            ServerMsg::connect_result(5, Ok(vec![1, 2, 3])),
             ServerMsg::connect_result(6, Err(ConnectError::Offline)),
-            ServerMsg::connect_result(7, Err(ConnectError::Revoked)),
+            ServerMsg::connect_result(7, Err(ConnectError::Forbidden)),
             ServerMsg::connect_result(8, Err(ConnectError::Busy)),
             ServerMsg::connect_result(10, Err(ConnectError::Unknown(77))),
             ServerMsg::Incoming {
                 session_id: 9,
                 peer: peer("10.0.0.7"),
+                grant: vec![7; 40],
                 observed: "10.0.0.8:4433".parse().unwrap(),
-                init: vec![7; 40],
             },
             ServerMsg::Incoming {
                 session_id: 9,
                 peer: peer("2001:db8::1"),
+                grant: vec![],
                 observed: "[2001:db8::2]:4433".parse().unwrap(),
-                init: vec![],
             },
-            ServerMsg::HostOnline { code: 123_456 },
+            ServerMsg::HostOnline { target_device_id: token },
             ServerMsg::DevicePresence(DevicePresence {
                 generation: 7,
-                online: vec![123_456],
-                offline: vec![654_321],
+                online: vec![token],
+                offline: vec![[8; 16]],
             }),
-            ServerMsg::Rekeyed { secret: [3; 16] },
-            ServerMsg::Registered {
-                code: 123_456,
-                secret: [4; 16],
+            ServerMsg::SessionReady { session_id: 9 },
+            ServerMsg::SessionClosed {
+                session_id: 9,
+                reason: SessionCloseReason::HostDenied,
+            },
+            ServerMsg::ConnectPending {
+                req_id: 3,
+                approval_id: [5; 16],
+                expires_at_ms: 1,
+            },
+            ServerMsg::AuditResult {
+                batch_id: 2,
+                accepted: 1,
+                rejected: vec![],
+            },
+            ServerMsg::PermitResult {
+                req_id: 2,
+                permit: Some(vec![1]),
+                error: None,
             },
         ] {
             let wire = encode(&m);
@@ -620,25 +632,25 @@ mod tests {
             Role::Host,
             "PC".into(),
             "Windows 11".into(),
+            "0.6.0".into(),
+            [1; 16],
+            [2; 16],
         ));
         let mut signal = Vec::new();
         for m in [
-            ClientMsg::Register {
-                reclaim: Some(Reclaim {
-                    code: 123_456,
-                    secret: [5; 16],
-                }),
-                keep: true,
-                rekey: false,
-            },
+            ClientMsg::Register,
             ClientMsg::Connect {
                 req_id: 4,
-                code: 123_456,
-                resume: Some([7; 16]),
-                init: vec![9; 20],
+                target_device_id: [7; 16],
+                requested_scopes: 3,
             },
-            ClientMsg::Rekey { secret: [5; 16] },
-            ClientMsg::Release,
+            ClientMsg::Authenticate {
+                user_token: "a.b.c".into(),
+            },
+            ClientMsg::AuditBatch {
+                batch_id: 1,
+                events: vec![vec![9; 20]],
+            },
         ] {
             signal.extend(encode(&m));
         }

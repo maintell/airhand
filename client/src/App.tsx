@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ConnectPendingOverlay } from "./components/ConnectPendingOverlay";
 import { GridView } from "./components/GridView";
 import { HomeView } from "./components/HomeView";
 import { Popouts } from "./components/PopoutView";
@@ -8,7 +9,7 @@ import { SettingsView } from "./components/SettingsView";
 import { TitleBar } from "./components/TitleBar";
 import { WallpaperProvider } from "./components/Wallpaper";
 import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
-import { allowClose, applyFullscreen, closeTab, loadDevices, reopenLast } from "./lib/actions";
+import { allowClose, applyFullscreen, closeTab, loadDevices, maybeOpenDeepLink, reopenLast } from "./lib/actions";
 import { api } from "./lib/api";
 import { supportedWebDecoders } from "./lib/codec";
 import { setLang, useLang } from "./lib/i18n";
@@ -73,11 +74,25 @@ function Main() {
       if (!live) return;
       store.configureServers(info, cfg);
       setLang(info.lang);
+      maybeOpenDeepLink(info);
     });
     const unServer = observeServer(api);
     // 本机的被控端（桌面版）：主页上的控制码、谁在控制本机，设置里本机的选项
     const unHost = api.host?.onChanged(store.setHost);
     void api.host?.state().then(store.setHost);
+    // v11 设备身份与登录（桌面版）：登录/注册完成后刷新可连接的设备列表
+    void api.device?.status().then(
+      (s) => {
+        if (!live) return;
+        store.setDevice(s);
+        if (s.loggedIn) void loadDevices();
+      },
+      (e) => console.warn("can't load device status", e),
+    );
+    const unDevice = api.device?.onChanged((s) => {
+      store.setDevice(s);
+      void loadDevices();
+    });
     // 自动更新（桌面版）：设置里显示，找到新版本时齿轮上有个小点
     const unUpdate = api.updates?.onChanged(store.setUpdate);
     void api.updates?.status().then(store.setUpdate);
@@ -126,6 +141,7 @@ function Main() {
       unServer();
       unLang();
       unHost?.();
+      unDevice?.();
       unUpdate?.();
       unClose?.();
       unWinFs();
@@ -161,7 +177,10 @@ function Main() {
           ) : active ? (
             <SessionView key={active.id} s={active} />
           ) : (
-            <HomeView />
+            <>
+              <HomeView />
+              <ConnectPendingOverlay />
+            </>
           )}
         </main>
       </WallpaperProvider>

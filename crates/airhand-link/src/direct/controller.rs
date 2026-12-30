@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use airhand_proto::SessionLane;
-use airhand_proto::handshake::RoutePolicy;
+use airhand_proto::intro::{DirectBind, RoutePolicy};
 use airhand_proto::session::{DirectOffer, PathReport, PathState};
 use quinn::{Connection, Endpoint};
 use serde::Serialize;
@@ -163,6 +163,12 @@ pub(crate) struct Session {
     pub offers: mpsc::Receiver<DirectOffer>,
     /// 回答被控端（`ControllerMsg::Direct`，排进命令队列）
     pub answer: Box<dyn Fn(DirectOffer) + Send + Sync>,
+    /// 本端直连证书（设备证书或临时证书）；`None` 表示直连不可用
+    pub cert: Option<Cert>,
+    /// 本次会话授权票据的 grant_id（直连绑定）
+    pub grant_id: [u8; 16],
+    /// 目标设备（被控端）的设备 ID
+    pub peer_device_id: Option<[u8; 16]>,
 }
 
 /// 会话的直连任务（见模块说明）。被控端不再发候选地址（会话结束）时返回
@@ -177,18 +183,18 @@ pub(crate) async fn run(s: Session) {
         feed,
         mut offers,
         answer,
+        cert,
+        grant_id,
+        peer_device_id,
     } = s;
     // 即使旧被控端仍发来提议，也不枚举地址、不回答、不打洞。
     if diagnostics.policy == RoutePolicy::RelayOnly {
         return;
     }
-    let cert = match Cert::generate() {
-        Ok(c) => c,
-        Err(e) => {
-            diagnostics.failed(PathState::Unavailable);
-            warn!(session_id, "direct paths are unavailable: {e:#}");
-            return;
-        }
+    let Some(cert) = cert else {
+        diagnostics.failed(PathState::Unavailable);
+        warn!(session_id, "direct paths are unavailable: no device certificate");
+        return;
     };
     // 与被控端并行观察另一地址族，避免不可达时双方各等一次超时。
     // candidates 会复用短期缓存。仅中转已在上面返回。
@@ -216,7 +222,7 @@ pub(crate) async fn run(s: Session) {
                 observed: Some(families),
             });
             tokio::select! {
-                c = connect(&endpoint, &cert, &offer, &addrs, &punch, &mut listening) => c,
+                c = connect(&endpoint, &cert, &offer, &addrs, &punch, &mut listening, peer_device_id) => c,
                 // 被控端已经开始下一轮了
                 o = offers.recv() => {
                     next = o;
@@ -238,6 +244,25 @@ pub(crate) async fn run(s: Session) {
                 continue;
             }
         };
+        // 直连 v2：先在控制流上发送 DirectBind 绑定本次会话与 GrantTicket
+        let bind = async {
+            let mut stream = conn.open_uni().await?;
+            stream
+                .write_all(&airhand_proto::framing::encode(&DirectBind {
+                    session_id,
+                    grant_id,
+                }))
+                .await?;
+            stream.finish()?;
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(e) = bind {
+            diagnostics.failed(PathState::HandshakeFailed);
+            debug!(session_id, "can't send DirectBind: {e:#}");
+            conn.close(0u32.into(), b"bind");
+            continue;
+        }
         // 被控端用的是这边开了控制通道的那一条：开不了就用不上
         let send = match open_lane(&conn, session_id, SessionLane::Control).await {
             Ok(s) => s,
@@ -286,11 +311,13 @@ async fn connect(
     addrs: &[SocketAddr],
     punch: &Punch,
     listening: &mut Listening<'_>,
+    peer_device_id: Option<[u8; 16]>,
 ) -> Result<Connection, PathState> {
     if addrs.is_empty() {
         return Err(PathState::Unavailable);
     }
-    let config = client_config(cert, host.cert).map_err(|_| PathState::Unavailable)?;
+    let config = client_config(cert, host.cert, peer_device_id)
+        .map_err(|_| PathState::Unavailable)?;
     let mut shots = punch.shots(addrs, host.punch);
     let mut handshake = false;
     let mut attempts = JoinSet::new();
@@ -395,7 +422,7 @@ mod tests {
                 punch: Some([3; 16]),
                 observed: None,
             };
-            let dial = connect(&ep, &cert, &offer, &addrs, &punch, &mut listener);
+            let dial = connect(&ep, &cert, &offer, &addrs, &punch, &mut listener, None);
             tokio::pin!(dial);
             let receive = async {
                 let mut packet = [0; 1500];
@@ -474,6 +501,7 @@ mod tests {
             &advertised,
             &punch,
             &mut listening,
+            None,
         );
         let accept = async {
             let mut buf = [0; 1500];

@@ -9,7 +9,7 @@
 //! 交给界面（WebView / 浏览器 / Android）：  头（现在 24 字节）| 负载
 //! ```
 //!
-//! 线上的包是加密的（见 [`crate::handshake`] 的"之后的每一帧"）：控制端读到一个包后原地解密，只看一眼头（统计、校验），
+//! 线上的包是加密的（见 [`crate::intro`] 的"之后的每一帧"）：控制端读到一个包后原地解密，只看一眼头（统计、校验），
 //! 不解码、不拷贝，原样交给界面；
 //! 界面按同一个格式解析（`client/src/lib/media.ts`、`android/.../controller/Protocol.kt` 里的 `Media`，
 //! 三边都用 `crates/airhand-link/tests/protocol.json` 里的样例检查）。
@@ -62,7 +62,7 @@
 //!   这一帧就解得了，中间的帧丢没丢都不要紧（例如被控端放弃了它们之后，从控制端解到了的长期参考帧接着编，
 //!   见 [`crate::session`] 的"帧流"）；
 //! * 关键帧不带它（什么都不依赖）；
-//! * 省略扩展的增量帧依赖这条通道上的前一帧（加密的计数紧挨着的那一帧，见 [`crate::handshake`]）。
+//! * 省略扩展的增量帧依赖这条通道上的前一帧（加密的计数紧挨着的那一帧，见 [`crate::intro`]）。
 //!
 //! 控制端只按这个判断，不解析码流；界面不用管它（头的长度照常跳过扩展）。
 //!
@@ -107,7 +107,7 @@ const EXT_REFERENCE: u8 = 1;
 pub const MAX_VIDEO_PACKET: usize = 32 * 1024 * 1024;
 /// 声音数据报的明文（[`audio_datagram`]）上限：加密之后正好放得进一个数据报（[`crate::datagram::MAX`]）
 pub const MAX_AUDIO_DATAGRAM: usize =
-    crate::datagram::MAX - crate::datagram::HEADER - crate::handshake::SEAL_OVERHEAD;
+    crate::datagram::MAX - crate::datagram::HEADER - crate::intro::SEAL_OVERHEAD;
 /// 声音包（头 + Opus 包）上限：带上长度前缀，单独一包放得进一个声音数据报
 pub const MAX_AUDIO_PACKET: usize = MAX_AUDIO_DATAGRAM - crate::framing::PREFIX;
 /// 一个 Opus 包最多这么大（被控端的编码器按它限长，见模块说明）
@@ -419,7 +419,7 @@ pub fn cursor_packet(c: &CursorState) -> Vec<u8> {
 pub fn frame(header: &[u8], payload: &[&[u8]]) -> Vec<u8> {
     debug_assert!(header.len() >= HEADER_LEN);
     let len = header.len() + payload.iter().map(|p| p.len()).sum::<usize>();
-    let mut buf = Vec::with_capacity(4 + len + crate::handshake::SEAL_OVERHEAD);
+    let mut buf = Vec::with_capacity(4 + len + crate::intro::SEAL_OVERHEAD);
     buf.extend_from_slice(&(len as u32).to_le_bytes());
     buf.extend_from_slice(header);
     for p in payload {

@@ -48,8 +48,16 @@ pub enum Problem {
     ServerTimeout,
     /// 对方暂时不在线（重连时才会遇到：服务器确认过是之前连上的那台），对方重新上线后自动重连
     HostOffline,
+    /// 连接需要管理员审批，但管理员拒绝了
+    ApprovalDenied,
+    /// 连接需要管理员审批，但审批在批准前过期了
+    ApprovalExpired,
+    /// 被控端本机用户拒绝了这次连接（或本机策略不允许）
+    HostDenied,
+    /// 控制面策略拒绝了这次连接
+    PolicyDenied,
 
-    // ── 端到端握手（见 airhand_proto::handshake）──
+    // ── 端到端握手（见 airhand_proto::intro）──
     /// 对方的身份（端到端加密的公钥）和之前记下的不一样：对方重装过、换了身份，或者有人在中间冒充它。
     /// 不自动重连；用户确认之后忘掉记下的身份再连
     HostKeyChanged,
@@ -74,8 +82,7 @@ pub enum Problem {
     HostEnded,
     /// 被控端长时间没有任何消息
     HostUnresponsive,
-    /// 被控端的用户断开了所有控制端。重连凭证作废了（[`ConnectError::Revoked`]）也是这个：
-    /// 通常就是因为对方断开过所有控制端（也可能是对方换了控制码、这个控制码给了别人）
+    /// 被控端的用户断开了所有控制端，或者控制面撤销了授权
     Kicked,
     /// 被控端的用户更换了控制码
     CodeChanged,
@@ -128,6 +135,10 @@ impl Problem {
                 | Problem::TerminalUnavailable
                 | Problem::ApplicationUnavailable
                 | Problem::ExtensionUnavailable
+                | Problem::ApprovalDenied
+                | Problem::ApprovalExpired
+                | Problem::HostDenied
+                | Problem::PolicyDenied
         )
     }
 }
@@ -155,6 +166,10 @@ impl fmt::Display for Problem {
             Problem::HostBusy => f.write_str("the host has reached its session limit"),
             Problem::ServerTimeout => f.write_str("the server didn't answer in time"),
             Problem::HostOffline => f.write_str("the host is offline, waiting for it to come back"),
+            Problem::ApprovalDenied => f.write_str("the administrator denied the connection request"),
+            Problem::ApprovalExpired => f.write_str("the administrator approval request expired"),
+            Problem::HostDenied => f.write_str("the remote user denied the connection"),
+            Problem::PolicyDenied => f.write_str("the connection was denied by policy"),
             Problem::HostKeyChanged => f.write_str(
                 "the host's identity changed (it was reinstalled, or someone is impersonating it)",
             ),
@@ -195,7 +210,12 @@ impl From<ConnectError> for Problem {
             ConnectError::RateLimited => Problem::RateLimited,
             ConnectError::Busy => Problem::HostBusy,
             ConnectError::Offline => Problem::HostOffline,
-            ConnectError::Revoked => Problem::Kicked,
+            ConnectError::Forbidden => Problem::PolicyDenied,
+            ConnectError::ApprovalDenied => Problem::ApprovalDenied,
+            ConnectError::ApprovalExpired => Problem::ApprovalExpired,
+            ConnectError::HostDenied => Problem::HostDenied,
+            ConnectError::Expired => Problem::SessionEnded,
+            ConnectError::Internal => Problem::failed("server internal error"),
             // 服务器的版本更新，拒绝的原因这边不认识
             ConnectError::Unknown(n) => {
                 Problem::failed(format!("the server refused the connection (reason {n})"))

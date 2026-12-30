@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use airhand_proto::SessionLane;
-use airhand_proto::handshake::PublicKey;
+use airhand_proto::intro::PublicKey;
 use anyhow::Result;
 use quinn::{Connection, SendStream};
 
@@ -17,7 +17,7 @@ use crate::secure::{FileKeys, Initiator, STEP_TIMEOUT, Sealer};
 /// 握手做完了、本端的通道开好了的会话（见模块说明）
 pub struct Established {
     pub session_id: u64,
-    /// 被控端的公钥、安全码（见 `airhand_proto::handshake`）
+    /// 被控端的公钥、安全码（见 `airhand_proto::intro`）
     pub peer: PublicKey,
     pub safety: String,
     /// 本端的控制通道（写的一半）和它的加密端（已经发出了确认，计数接着往下数）
@@ -51,9 +51,11 @@ pub async fn establish(
     initiator: Initiator,
 ) -> Result<Established> {
     let (mut inbox, registration) = router.register(session_id);
-    let mut control_in = first_stream(&mut inbox.control, STEP_TIMEOUT).await?;
+    // v11：控制端先开控制通道，把手里的 ControllerIntro 作为第一帧发出（计数 0）。
     let mut control = open_lane(conn, session_id, SessionLane::Control).await?;
-    let done = initiator.finish(&mut control_in, &mut control).await?;
+    let done = initiator.start(&mut control).await?;
+    // 被控端随后打开它的控制通道（后续 HostMsg 从这条流来）。
+    let control_in = first_stream(&mut inbox.control, STEP_TIMEOUT).await?;
     let bulk = open_lane(conn, session_id, SessionLane::Bulk).await?;
     let mut secured = done.secured;
     let paths = Paths::new(conn.clone());

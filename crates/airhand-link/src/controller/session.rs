@@ -29,7 +29,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use quinn::SendStream;
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::{CLIPBOARD_POLL, Clip, ClipboardSync, send_clipboard};
@@ -221,6 +221,14 @@ impl AckState {
 ///
 /// 返回 `Err` 表示界面已经不在了（窗口关了、浏览器断开了），会话随之结束。
 pub trait SessionUi: Send + Sync + 'static {
+    /// 连接正在等待管理员审批（v11）：`approval_id` 与 `expires_at_ms`。
+    /// 旧界面可以忽略（会继续等到 ConnectResult 或超时）。
+    fn connect_pending(&self, _approval_id: &[u8; 16], _expires_at_ms: u64) {}
+
+    /// 控制面已授权，正在等待被控端本机用户同意（v11：GrantTicket 带 host_consent_required）。
+    /// 旧界面可以忽略（会继续等到 SessionReady 或超时）。
+    fn host_consent_pending(&self) {}
+
     /// 本进程的播放器可以直接接收已校验、排好序的视频包（不得在这里等解码）。
     /// 接收后由会话立即确认；未接管时原封不动地退回，仍走 `packet` 和界面的确认。
     fn native_video(&self, _header: &VideoHeader, packet: Vec<u8>) -> Result<(), Vec<u8>> {
@@ -343,7 +351,7 @@ pub enum SessionEvent {
         landscape: Option<bool>,
         shared: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
-        position: Option<airhand_proto::handshake::ExtensionPosition>,
+        position: Option<airhand_proto::intro::ExtensionPosition>,
     },
     Applications {
         state: ApplicationState,
@@ -601,6 +609,10 @@ pub(super) struct SessionIo {
     pub files: (Files, OwnedTask<()>),
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取）
     pub remote: Arc<std::sync::Mutex<Option<RemoteOffer>>>,
+    /// 工具许可请求等待表（HostMsg::ToolResult 回包）
+    pub tool_pending: super::ToolPending,
+    /// 服务器要求结束会话（管理员强断/设备吊销等）时给出的原因
+    pub forced_close: watch::Receiver<Option<Problem>>,
 }
 
 /// 会话的直连任务（[`crate::direct::controller`]）：被控端发来的候选地址交给它
@@ -647,6 +659,8 @@ pub(super) async fn run(
         camera: (camera, camera_sealer),
         files: (files, _files_task),
         remote,
+        tool_pending,
+        mut forced_close,
     } = io;
     let mut file_notices = files.notices();
     let notices_ui = ui.clone();
@@ -923,6 +937,15 @@ pub(super) async fn run(
                 HostMsg::Files(None) => {}
                 // 只有独立的设备操作会话才接收结果，普通会话不处理。
                 HostMsg::DeviceAction(_) => {}
+                HostMsg::ToolResult { req_id, ok, error } => {
+                    if let Some(tx) = tool_pending.lock().unwrap().remove(&req_id) {
+                        let _ = tx.send(if ok {
+                            Ok(())
+                        } else {
+                            Err(error.unwrap_or_else(|| "tool permit denied".into()))
+                        });
+                    }
+                }
                 HostMsg::Bye(reason) => {
                     if let ByeReason::Unknown(n) = reason {
                         info!(
@@ -1239,9 +1262,20 @@ pub(super) async fn run(
         }
         std::future::pending::<()>().await
     };
+    let forced = async move {
+        loop {
+            if let Some(p) = (*forced_close.borrow_and_update()).clone() {
+                return p;
+            }
+            if forced_close.changed().await.is_err() {
+                return Problem::SessionEnded;
+            }
+        }
+    };
     let result: Result<()> = tokio::select! {
         r = reader => r,
         r = ticker => r,
+        p = forced => Err(p.into()),
         _ = repeater => Ok(()),
         () = reporter => Ok(()),
         () = clipper => Ok(()),
@@ -1564,7 +1598,7 @@ mod tests {
                 state: ExtensionState::Starting,
                 landscape: Some(false),
                 shared: false,
-                position: Some(airhand_proto::handshake::ExtensionPosition::Left),
+                position: Some(airhand_proto::intro::ExtensionPosition::Left),
             })
             .unwrap(),
             json!({"type": "extension", "state": "starting", "landscape": false, "shared": false, "position": "left"})

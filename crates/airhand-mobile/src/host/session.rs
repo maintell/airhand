@@ -13,7 +13,7 @@ use airhand_link::host::{
     Acks, Admitted, Encoded, Outbox, Platform, Request, SendError, Senders, Start, serve,
 };
 use airhand_proto::SessionLane;
-use airhand_proto::handshake::{DeviceAction, SessionMode};
+use airhand_proto::intro::{DeviceAction, SessionMode};
 use airhand_proto::session::{
     ByeReason, DeviceActionStatus, HostHello, HostMsg, InputEvent, Notice, SystemAction,
 };
@@ -41,7 +41,7 @@ pub async fn run(inc: Incoming, shared: Arc<Shared>) -> Result<()> {
         },
         move |admitted, senders| {
             // 控制端确认了握手才在列表里显示它、提醒本机用户（Platform::confirmed）
-            let view_only = admitted.mode == airhand_proto::handshake::SessionMode::ViewOnly;
+            let view_only = admitted.mode == airhand_proto::intro::SessionMode::ViewOnly;
             let mut phone = Phone::new(sh, id, senders, view_only);
             phone.publish = Some((ip, admitted.clone()));
             phone
@@ -292,6 +292,8 @@ impl Platform for Phone {
             | Request::Annotate { .. } => {}
             // 手机开不了终端（Gate::terminal 默认不提供，终端会话进不来；终端的请求也不会到平台）
             Request::Terminal(_) => {}
+            // 手机端不提供 Agent 工具，忽略了许可握手
+            Request::ToolPermit { .. } | Request::ToolRelease { .. } => {}
         }
         Ok(())
     }
@@ -496,7 +498,7 @@ mod tests {
                 audio: false,
                 view: Vec::new(),
                 privacy: false,
-                mode: airhand_proto::handshake::SessionMode::ViewOnly,
+                mode: airhand_proto::intro::SessionMode::ViewOnly,
                 extension_position: None,
             },
         ));

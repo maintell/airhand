@@ -46,7 +46,9 @@ import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -83,6 +85,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -108,6 +111,7 @@ import app.airhand.android.data.selectedRelay
 import app.airhand.android.data.servers
 import app.airhand.android.data.withRelay
 import app.airhand.android.data.withoutRelay
+import org.json.JSONObject
 import app.airhand.android.host.HostService
 import app.airhand.android.host.HostState
 import app.airhand.android.ui.ChoiceDialog
@@ -147,6 +151,9 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
     val s by app.settings.flow.collectAsState()
     val server by key(app.controller) { app.controller.server.collectAsState() }
     val devices by app.devices.flow.collectAsState()
+    val account by app.account.flow.collectAsState()
+    val accountBusy by app.account.busy.collectAsState()
+    val accountError by app.account.error.collectAsState()
     val host by HostState.flow.collectAsState()
     val paired = app.pairing.flow.collectAsState().value?.paired?.size ?: 0
     val crashes by CrashLog.summary.collectAsState()
@@ -248,50 +255,88 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
                     Text(stringResource(R.string.terminal_help), Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodyMedium)
                 }
                 SettingsCategory.NETWORK_DEVICE -> {
-                    SectionTitle(stringResource(R.string.settings_server))
-                    for (relay in s.servers) {
-                        val selected = relay == s.selectedRelay
-                        val label = if (relay.server == s.server) stringResource(R.string.server_primary) else relay.label
-                        val detail = listOfNotNull(
-                            relay.server.takeUnless { it == label },
-                            if (selected) Messages.server(ctx, server) else null,
-                            when {
-                                relay.fingerprint.isNotBlank() -> "${stringResource(R.string.server_fingerprint)} · ${relay.fingerprint.take(16)}…"
-                                relay.remembered != null -> stringResource(R.string.fingerprint_learned, "${relay.remembered.take(16)}…")
-                                else -> stringResource(R.string.fingerprint_none)
-                            },
-                        ).joinToString("\n")
-                        Item(Icons.Outlined.Dns, label, detail) { editingServer = relay.server }
+                    SectionTitle(stringResource(R.string.account_section))
+                    Item(Icons.Outlined.Dns, stringResource(R.string.account_control_url), account.controlUrl.ifBlank { "—" }) {
+                        dialog = "accountUrl"
                     }
-                    if (s.relays.size < Relay.MAX_EXTRA) {
-                        TextButton(onClick = { editingServer = "" }, modifier = Modifier.padding(horizontal = 16.dp)) {
-                            Icon(Icons.Outlined.Add, null)
-                            Text(stringResource(R.string.server_add))
+                    Item(
+                        Icons.Outlined.VerifiedUser,
+                        stringResource(R.string.account_ca),
+                        if (account.controlCaPem.isBlank()) stringResource(R.string.account_ca_none) else stringResource(R.string.account_ca_set),
+                    ) { dialog = "accountCa" }
+                    Item(
+                        Icons.Outlined.Smartphone,
+                        stringResource(R.string.account_device_name),
+                        account.displayName.ifBlank { app.settings.deviceName() },
+                    ) { dialog = "accountName" }
+                    if (account.enrolled) {
+                        Item(Icons.Outlined.VerifiedUser, stringResource(R.string.account_device_id), account.deviceId) {
+                            app.clipboard.write(account.deviceId)
+                            scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
                         }
                     }
+                    if (account.enrolled) {
+                        Item(
+                            Icons.Outlined.Info,
+                            stringResource(R.string.account_status),
+                            when {
+                                account.loggedIn -> stringResource(R.string.account_logged_in, account.userDisplayName?.takeIf { it.isNotBlank() } ?: (account.userEmail ?: ""))
+                                account.sessionExpired -> stringResource(R.string.account_session_expired)
+                                else -> stringResource(R.string.account_login_required)
+                            },
+                            warn = account.sessionExpired,
+                        ) { dialog = if (account.loggedIn) "accountLogout" else "accountLogin" }
+                    }
+                    accountError?.let { p ->
+                        Text(
+                            Messages.problem(ctx, p),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (accountBusy) {
+                        Row(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.padding(end = 8.dp).width(18.dp).height(18.dp), strokeWidth = 2.dp)
+                            Text(stringResource(R.string.account_registering), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            enabled = !accountBusy && account.controlUrl.isNotBlank(),
+                            onClick = {
+                                if (account.enrolled) {
+                                    dialog = "accountRegister"
+                                } else {
+                                    app.account.update { it.copy(displayName = it.displayName.ifBlank { app.settings.deviceName() }) }
+                                    app.accountCall(JSONObject().put("cmd", "enroll").put("displayName", app.settings.deviceName()))
+                                }
+                            },
+                        ) {
+                            Text(stringResource(if (account.enrolled) R.string.account_register_again else R.string.account_register))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(
+                            enabled = !accountBusy && account.enrolled,
+                            onClick = { app.accountCall(JSONObject().put("cmd", "refresh")) },
+                        ) { Text(stringResource(R.string.account_refresh)) }
+                    }
                     Text(
-                        stringResource(R.string.server_multi_hint),
+                        stringResource(R.string.account_register_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                     )
+                    if (account.enrolled && account.loggedIn) {
+                        TextButton(
+                            onClick = { app.accountCall(JSONObject().put("cmd", "logout")) },
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        ) { Text(stringResource(R.string.account_logout)) }
+                    }
 
-                    Item(Icons.Outlined.Speed, stringResource(R.string.route_preference), stringResource(Messages.routeName(s.route))) { dialog = "route" }
                     SectionTitle(stringResource(R.string.settings_this_device))
                     Item(Icons.Outlined.Smartphone, stringResource(R.string.device_name), app.settings.deviceName()) { dialog = "name" }
-                    val saved = host.code ?: app.hostCodes.load()?.code?.toString()
-                    Item(
-                        Icons.Outlined.Refresh,
-                        stringResource(R.string.share_new_code),
-                        if (saved != null) stringResource(R.string.settings_current_code, Code.format(saved)) else stringResource(R.string.settings_no_code),
-                        enabled = saved != null,
-                    ) { dialog = "newCode" }
-                    Item(
-                        Icons.Outlined.VerifiedUser,
-                        stringResource(R.string.settings_paired),
-                        if (paired > 0) pluralStringResource(R.plurals.settings_paired_count, paired, paired) else stringResource(R.string.settings_paired_none),
-                        enabled = paired > 0,
-                    ) { dialog = "forgetPaired" }
+                    Item(Icons.Outlined.Speed, stringResource(R.string.route_preference), stringResource(Messages.routeName(s.route))) { dialog = "route" }
                 }
                 SettingsCategory.ABOUT -> {
                     SectionTitle(stringResource(R.string.settings_general))
@@ -337,6 +382,71 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
         ServerDialog(s, address.takeIf { it.isNotEmpty() }, onDismiss = { editingServer = null })
     }
     when (dialog) {
+        "accountUrl" -> EditTextDialog(
+            title = stringResource(R.string.account_control_url),
+            initial = account.controlUrl,
+            label = stringResource(R.string.account_control_url),
+            supporting = stringResource(R.string.account_control_url_hint),
+            placeholder = "https://control.example:38443",
+            keyboardType = KeyboardType.Uri,
+            onDismiss = { dialog = null },
+            onSave = { v ->
+                dialog = null
+                app.account.update { it.copy(controlUrl = v.trim()) }
+            },
+        )
+        "accountCa" -> EditTextDialog(
+            title = stringResource(R.string.account_ca),
+            initial = account.controlCaPem,
+            supporting = stringResource(R.string.account_ca_hint),
+            singleLine = false,
+            onDismiss = { dialog = null },
+            onSave = { v ->
+                dialog = null
+                app.account.update { it.copy(controlCaPem = v.trim()) }
+            },
+        )
+        "accountName" -> EditTextDialog(
+            title = stringResource(R.string.account_device_name),
+            initial = account.displayName,
+            placeholder = app.settings.deviceName(),
+            onDismiss = { dialog = null },
+            onSave = { v ->
+                dialog = null
+                app.account.update { it.copy(displayName = v.trim()) }
+            },
+        )
+        "accountRegister" -> ConfirmDialog(
+            title = stringResource(R.string.account_register_again),
+            text = stringResource(R.string.account_register_again_text),
+            confirm = stringResource(R.string.account_register_again),
+            destructive = true,
+            onDismiss = { dialog = null },
+            onConfirm = {
+                dialog = null
+                app.account.update { it.copy(displayName = it.displayName.ifBlank { app.settings.deviceName() }) }
+                app.accountCall(JSONObject().put("cmd", "enroll").put("displayName", app.settings.deviceName()))
+            },
+        )
+        "accountLogin" -> AccountLoginDialog(
+            initialEmail = account.userEmail.orEmpty(),
+            busy = accountBusy,
+            onDismiss = { dialog = null },
+            onLogin = { email, password ->
+                dialog = null
+                app.accountCall(JSONObject().put("cmd", "login").put("email", email).put("password", password))
+            },
+        )
+        "accountLogout" -> ConfirmDialog(
+            title = stringResource(R.string.account_logout),
+            text = stringResource(R.string.account_logout_text),
+            confirm = stringResource(R.string.account_logout),
+            onDismiss = { dialog = null },
+            onConfirm = {
+                dialog = null
+                app.accountCall(JSONObject().put("cmd", "logout"))
+            },
+        )
         "route" -> ChoiceDialog(
             title = stringResource(R.string.route_preference),
             options = RoutePolicy.entries,
@@ -520,6 +630,50 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
             },
         )
     }
+}
+
+@Composable
+private fun AccountLoginDialog(
+    initialEmail: String,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onLogin: (String, String) -> Unit,
+) {
+    var email by remember { mutableStateOf(initialEmail) }
+    var password by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.account_login)) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text(stringResource(R.string.account_email)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text(stringResource(R.string.account_password)) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && email.isNotBlank() && password.isNotEmpty(),
+                onClick = { onLogin(email.trim(), password) },
+            ) { Text(stringResource(R.string.account_login)) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
 }
 
 @Composable

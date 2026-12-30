@@ -1,6 +1,11 @@
 import SwiftUI
 
-/// 设置：服务器、本机、远程控制的默认值、数据、关于
+private enum AccountField: String, Identifiable, Equatable {
+    case url, ca, name
+    var id: String { rawValue }
+}
+
+/// 设置：设备与账号、本机、远程控制的默认值、数据、关于
 struct SettingsView: View {
     @Bindable var app: AppModel
     private struct ServerTarget: Identifiable {
@@ -15,11 +20,15 @@ struct SettingsView: View {
     @State private var showTips = false
     @State private var hostCode = SavedHostCode.load()
     @State private var paired = PairingFile.pairedCount
+    @State private var accountField: AccountField?
+    @State private var showAccountLogin = false
+    @State private var confirmRegister = false
+    @State private var confirmAccountLogout = false
 
     var body: some View {
         NavigationStack {
             Form {
-                servers
+                accountSection
 
                 Section {
                     Picker(L.t("route_preference"), selection: $app.settings.route) {
@@ -35,19 +44,6 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         TextField(L.t("device_name"), text: $name, prompt: Text(AppModel.deviceName(AppSettings())))
                         Text(L.t("device_name_hint")).font(.caption).foregroundStyle(Theme.sub)
-                    }
-                    Button { confirmNewCode = true } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L.t("share_new_code")).foregroundStyle(Theme.text)
-                            Text(currentCode).font(.caption).foregroundStyle(Theme.sub)
-                        }
-                    }
-                    Button { if paired > 0 { confirmForget = true } } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L.t("settings_paired")).foregroundStyle(Theme.text)
-                            Text(paired > 0 ? L.t("settings_paired_count", paired) : L.t("settings_paired_none"))
-                                .font(.caption).foregroundStyle(Theme.sub)
-                        }
                     }
                 }
 
@@ -143,23 +139,17 @@ struct SettingsView: View {
             .navigationTitle(L.t("tab_settings"))
         }
         .onAppear(perform: load)
-        .onChange(of: app.settings.server) { hostCode = SavedHostCode.load() }
         .sheet(item: $editingServer) { target in ServerEditor(app: app, original: target.original) }
+        .sheet(item: $accountField) { field in AccountFieldEditor(app: app, field: field) }
+        .sheet(isPresented: $showAccountLogin) { AccountLoginSheet(app: app) }
         .onChange(of: app.settings.updateChannel) { _, _ in app.updater.channelChanged() }
         .onChange(of: app.settings.checkUpdates) { _, on in if on { app.updater.autoCheck() } }
-        .confirmationDialog(L.t("share_new_code_title"), isPresented: $confirmNewCode, titleVisibility: .visible) {
-            Button(L.t("share_new_code"), role: .destructive) {
-                app.newHostCode()
-                hostCode = SavedHostCode.load()
-                paired = PairingFile.pairedCount
-            }
-        } message: { Text(L.t("share_new_code_text")) }
-        .confirmationDialog(L.t("share_forget_paired_title"), isPresented: $confirmForget, titleVisibility: .visible) {
-            Button(L.t("forget"), role: .destructive) {
-                app.forgetPaired()
-                paired = 0
-            }
-        } message: { Text(L.t("share_forget_paired_text")) }
+        .confirmationDialog(L.t("account_register_again"), isPresented: $confirmRegister, titleVisibility: .visible) {
+            Button(L.t("account_register_again"), role: .destructive) { registerAccount() }
+        } message: { Text(L.t("account_register_again_text")) }
+        .confirmationDialog(L.t("account_logout"), isPresented: $confirmAccountLogout, titleVisibility: .visible) {
+            Button(L.t("account_logout"), role: .destructive) { app.accountCall(["cmd": "logout"]) }
+        } message: { Text(L.t("account_logout_text")) }
         .confirmationDialog(L.t("clear_devices"), isPresented: $confirmClear, titleVisibility: .visible) {
             Button(L.t("delete"), role: .destructive) {
                 app.closeSession()
@@ -168,6 +158,83 @@ struct SettingsView: View {
             }
         } message: { Text(L.t("clear_devices_confirm")) }
         .sheet(isPresented: $showTips) { GestureTips(mode: .trackpad).presentationDetents([.large]) }
+    }
+
+    // ── 设备与账号（v11 控制面） ──
+
+    private var accountSection: some View {
+        let acc = app.account.value
+        return Section {
+            accountRow(L.t("account_control_url"), acc.controlUrl.isEmpty ? "—" : acc.controlUrl) {
+                accountField = .url
+            }
+            accountRow(L.t("account_ca"), acc.controlCaPem.isEmpty ? L.t("account_ca_none") : L.t("account_ca_set")) {
+                accountField = .ca
+            }
+            accountRow(L.t("account_device_name"), acc.displayName.isEmpty ? AppModel.deviceName(app.settings) : acc.displayName) {
+                accountField = .name
+            }
+            if acc.enrolled {
+                accountRow(L.t("account_device_id"), acc.deviceId) {
+                    UIPasteboard.general.string = acc.deviceId
+                    app.show(L.t("copied"))
+                }
+                let status = acc.loggedIn
+                    ? L.t("account_logged_in", acc.userDisplayName?.isEmpty == false ? acc.userDisplayName! : (acc.userEmail ?? ""))
+                    : L.t(acc.sessionExpired ? "account_session_expired" : "account_login_required")
+                accountRow(L.t("account_status"), status, warn: acc.sessionExpired) {
+                    if acc.loggedIn { confirmAccountLogout = true } else { showAccountLogin = true }
+                }
+            }
+            if let problem = app.account.error {
+                Text(Messages.problem(problem)).font(.caption).foregroundStyle(Theme.bad)
+            }
+            if app.account.busy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L.t("account_registering")).font(.caption).foregroundStyle(Theme.sub)
+                }
+            }
+            HStack(spacing: 12) {
+                Button(acc.enrolled ? L.t("account_register_again") : L.t("account_register")) {
+                    if acc.enrolled { confirmRegister = true } else { registerAccount() }
+                }
+                .disabled(app.account.busy || acc.controlUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+                Button(L.t("account_refresh")) {
+                    app.accountCall(["cmd": "refresh"])
+                }
+                .disabled(app.account.busy || !acc.enrolled)
+            }
+            if acc.enrolled && acc.loggedIn {
+                Button(L.t("account_logout"), role: .destructive) { confirmAccountLogout = true }
+            }
+        } header: {
+            Text(L.t("account_section"))
+        } footer: {
+            Text(L.t("account_register_hint"))
+        }
+    }
+
+    private func accountRow(_ title: String, _ value: String, warn: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).foregroundStyle(Theme.text)
+                    Text(value).font(.caption).foregroundStyle(warn ? Theme.warn : Theme.sub).lineLimit(2)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.sub)
+            }
+        }
+    }
+
+    private func registerAccount() {
+        let display = AppModel.deviceName(app.settings)
+        app.account.update { acc in
+            if acc.displayName.trimmingCharacters(in: .whitespaces).isEmpty { acc.displayName = display }
+        }
+        app.accountCall(["cmd": "enroll", "displayName": display])
     }
 
     private var servers: some View {
@@ -240,6 +307,121 @@ struct SettingsView: View {
     private func save() {
         app.settings.deviceName = name.trimmingCharacters(in: .whitespaces)
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+private struct AccountFieldEditor: View {
+    let app: AppModel
+    let field: AccountField
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    private var title: String {
+        switch field {
+        case .url: return L.t("account_control_url")
+        case .ca: return L.t("account_ca")
+        case .name: return L.t("account_device_name")
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                switch field {
+                case .url:
+                    Section {
+                        TextField(L.t("account_control_url"), text: $text, prompt: Text(L.t("account_control_url_hint")))
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    } footer: {
+                        Text(L.t("account_control_url_hint"))
+                    }
+                case .ca:
+                    Section {
+                        TextEditor(text: $text).font(.caption.monospaced()).frame(minHeight: 180)
+                    } header: {
+                        Text(L.t("account_ca"))
+                    } footer: {
+                        Text(L.t("account_ca_hint"))
+                    }
+                case .name:
+                    Section {
+                        TextField(L.t("account_device_name"), text: $text)
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L.t("cancel")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button(L.t("save")) { save() } }
+            }
+            .onAppear {
+                let acc = app.account.value
+                switch field {
+                case .url: text = acc.controlUrl
+                case .ca: text = acc.controlCaPem
+                case .name: text = acc.displayName
+                }
+            }
+        }
+    }
+
+    private func save() {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let which = field
+        let value = which == .ca ? text : trimmed
+        app.account.update { acc in
+            switch which {
+            case .url: acc.controlUrl = value
+            case .ca: acc.controlCaPem = value
+            case .name: acc.displayName = value
+            }
+        }
+        dismiss()
+    }
+}
+
+private struct AccountLoginSheet: View {
+    @Bindable var app: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var email = ""
+    @State private var password = ""
+
+    private var canSubmit: Bool {
+        !app.account.busy && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(L.t("account_email"), text: $email)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .keyboardType(.emailAddress).textContentType(.username)
+                    SecureField(L.t("account_password"), text: $password).textContentType(.password)
+                }
+                if let problem = app.account.error {
+                    Text(Messages.problem(problem)).font(.caption).foregroundStyle(Theme.bad)
+                }
+                if app.account.busy {
+                    HStack { ProgressView(); Spacer() }
+                }
+            }
+            .navigationTitle(L.t("account_login"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L.t("cancel")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L.t("account_login")) {
+                        let mail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+                        app.accountCall(["cmd": "login", "email": mail, "password": password]) { reply in
+                            if reply.obj("ok") != nil { dismiss() }
+                        }
+                    }.disabled(!canSubmit)
+                }
+            }
+            .onAppear { email = app.account.value.userEmail ?? "" }
+        }
     }
 }
 

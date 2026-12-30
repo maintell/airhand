@@ -171,7 +171,7 @@ final class RemoteSession {
         saved = app.devices.get(deviceKey(client.address, code))
         resume = saved?.resume.isEmpty == false ? saved?.resume : nil
         hostKey = forgetKey ? nil : saved?.hostKey
-        hostName = saved?.title ?? Code.format(code)
+        hostName = saved?.title ?? deviceDisplayCode(code)
         hostOs = saved?.hostOs ?? ""
         audioOn = app.settings.audio
         avSyncOn = app.settings.avSync
@@ -325,7 +325,7 @@ final class RemoteSession {
             case .connected:
                 if client.handle != 0 { return nil }
             case .disconnected(let reason):
-                if !connectedOnce && ["incompatible", "certMismatch", "failed"].contains(reason.kind) { return reason }
+                if !connectedOnce && ["incompatible", "certMismatch", "failed", "notEnrolled", "loginRequired", "notReady"].contains(reason.kind) { return reason }
                 if Date().timeIntervalSince(start) > limit { return reason }
             case .connecting:
                 if Date().timeIntervalSince(start) > limit { return Problem(kind: "serverTimeout") }

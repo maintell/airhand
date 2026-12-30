@@ -12,7 +12,7 @@ use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::JoinHandle;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -79,6 +79,12 @@ pub struct AgentStatus {
 #[serde(untagged)]
 enum FromAgent {
     Status(Box<AgentStatus>),
+    /// 代写设备配置的结果（[`save_device_blocking`]）：要放在 `Terminal` 前面，
+    /// 否则缺少 `output` 的 JSON 会被 `Terminal` 的 `Option` 字段吞掉
+    DeviceSaved {
+        ok: bool,
+        error: Option<String>,
+    },
     Terminal { output: Option<TerminalChunk> },
 }
 
@@ -169,6 +175,15 @@ pub enum ToAgent {
     RememberRelay {
         server: String,
         fingerprint: [u8; 32],
+    },
+    /// v11 设备身份/运行时配置：为所有用户安装时托盘和 CLI 写不了安装目录，由服务里的被控端代写
+    /// `config.toml` 和证书/CA 文件；`reload` 时重建被控端链路。保存结果随管道回复（[`FromAgent::DeviceSaved`]）。
+    SaveDevice {
+        settings: crate::config::DeviceSettings,
+        cert_pem: Option<String>,
+        device_ca_pem: Option<String>,
+        control_ca_pem: Option<String>,
+        reload: bool,
     },
 }
 
@@ -556,8 +571,68 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgen
                 Err(e) => warn!("can't save the devices: {e}"),
             }
         }
+        ToAgent::SaveDevice {
+            settings,
+            cert_pem,
+            device_ca_pem,
+            control_ca_pem,
+            reload,
+        } => {
+            let r = tokio::task::spawn_blocking(move || {
+                save_device_bundle(
+                    &settings,
+                    cert_pem,
+                    device_ca_pem,
+                    control_ca_pem,
+                    reload,
+                )
+            })
+            .await;
+            let (ok, error) = match r {
+                Ok(Ok(())) => {
+                    debug!("saved device settings");
+                    (true, None)
+                }
+                Ok(Err(e)) => {
+                    warn!("can't save device settings: {e:#}");
+                    (false, Some(format!("{e:#}")))
+                }
+                Err(e) => {
+                    warn!("can't save device settings: {e}");
+                    (false, Some(e.to_string()))
+                }
+            };
+            return Some(FromAgent::DeviceSaved { ok, error });
+        }
     }
     None
+}
+
+/// 把设备配置文件（证书/CA）和 `[device]` 表写到 `config.toml` 所在目录（被控端以 SYSTEM 身份执行）。
+fn save_device_bundle(
+    settings: &crate::config::DeviceSettings,
+    cert_pem: Option<String>,
+    device_ca_pem: Option<String>,
+    control_ca_pem: Option<String>,
+    reload: bool,
+) -> anyhow::Result<()> {
+    let dir = crate::config::path()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .ok_or_else(|| anyhow::anyhow!("no configuration directory"))?;
+    for (name, pem) in [
+        (crate::device::DEVICE_CERT, cert_pem),
+        (crate::device::DEVICE_CA, device_ca_pem),
+        (crate::device::CONTROL_CA, control_ca_pem),
+    ] {
+        if let Some(pem) = pem {
+            crate::config::write_atomic(&dir.join(name), pem.as_bytes())?;
+        }
+    }
+    crate::config::save_device_settings(settings)?;
+    if reload {
+        crate::config::reload_link();
+    }
+    Ok(())
 }
 
 // ───────────────────────────── 托盘一侧 ─────────────────────────────
@@ -608,6 +683,85 @@ impl Drop for AgentLink {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// 服务模式下把设备配置交给服务里的被控端代写，并等待结果（超时或服务不在时返回错误）。
+/// 每次请求开一条短连接：服务端按同一会话的 Airhand 进程校验，处理完回复 [`FromAgent::DeviceSaved`]。
+pub fn save_device_blocking(
+    settings: crate::config::DeviceSettings,
+    cert_pem: Option<String>,
+    device_ca_pem: Option<String>,
+    control_ca_pem: Option<String>,
+    reload: bool,
+) -> anyhow::Result<()> {
+    let msg = ToAgent::SaveDevice {
+        settings,
+        cert_pem,
+        device_ca_pem,
+        control_ca_pem,
+        reload,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("can't start a runtime to reach the Airhand service")?;
+    rt.block_on(save_device_exchange(msg))
+}
+
+async fn save_device_exchange(msg: ToAgent) -> Result<()> {
+    let name = pipe_name(my_session());
+    let mut last: Option<std::io::Error> = None;
+    let mut pipe = None;
+    for _ in 0..40 {
+        match open(&name) {
+            Ok(p) => {
+                pipe = Some(p);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => {
+                last = Some(e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => {
+                last = Some(e);
+                break;
+            }
+        }
+    }
+    let pipe = pipe.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the Airhand service isn't reachable from this session: {}",
+            last.map(|e| e.to_string()).unwrap_or_default()
+        )
+    })?;
+    let (r, mut w) = tokio::io::split(pipe);
+    let mut lines = BufReader::new(r).lines();
+    send_line(&mut w, &msg)
+        .await
+        .context("sending device settings to the Airhand service")?;
+    let exchange = async {
+        loop {
+            let Some(line) = lines.next_line().await? else {
+                bail!("the Airhand service closed the pipe");
+            };
+            if let Ok(FromAgent::DeviceSaved { ok, error }) =
+                serde_json::from_str::<FromAgent>(&line)
+            {
+                if ok {
+                    return Ok(());
+                }
+                bail!(
+                    "{}",
+                    error.unwrap_or_else(|| "saving device settings failed".into())
+                );
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), exchange)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("timed out waiting for the Airhand service to save device settings")
+        })?
 }
 
 async fn run(
@@ -768,6 +922,7 @@ async fn talk(
                 let Some(line) = line? else { return Ok(()) };
                 let st = match serde_json::from_str::<FromAgent>(&line)? {
                     FromAgent::Status(st) => *st,
+                    FromAgent::DeviceSaved { .. } => continue,
                     FromAgent::Terminal { output } => {
                         if let Some(reply) = pending.take() {
                             let _ = reply.send(output);
@@ -1153,6 +1308,133 @@ mod tests {
         tokio::select! {
             result = link => panic!("tray exited early: {result:?}"),
             result = tokio::time::timeout(Duration::from_secs(5), check) => result.unwrap(),
+        }
+    }
+
+    /// `FromAgent` 是 untagged：设备保存回执、终端回复和状态不能互相吞掉
+    #[test]
+    fn device_saved_reply_is_distinct_from_status_and_terminal() {
+        let saved =
+            serde_json::to_string(&FromAgent::DeviceSaved { ok: true, error: None }).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<FromAgent>(&saved).unwrap(),
+            FromAgent::DeviceSaved { ok: true, error: None }
+        ));
+        let terminal = serde_json::to_string(&FromAgent::Terminal { output: None }).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<FromAgent>(&terminal).unwrap(),
+            FromAgent::Terminal { output: None }
+        ));
+        let status = serde_json::to_string(&FromAgent::Status(Box::new(AgentStatus {
+            host: HostStatus::default(),
+            autostart: false,
+            server: None,
+            relays: Vec::new(),
+        })))
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<FromAgent>(&status).unwrap(),
+            FromAgent::Status(_)
+        ));
+    }
+
+    #[test]
+    fn save_device_bundle_writes_certificates_and_device_table() {
+        let _serial = crate::config::test_lock();
+        crate::config::clear_test_last();
+        let dir = std::env::temp_dir().join(format!(
+            "airhand-ipc-device-{:016x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "server = \"old.example:1\"\n").unwrap();
+        crate::config::TEST_PATH.with(|p| *p.borrow_mut() = Some(path.clone()));
+        let settings = crate::config::DeviceSettings {
+            control_url: "https://control.example:38443".into(),
+            tenant_id: "tenant".into(),
+            device_id: "device".into(),
+            relay_endpoint: "relay.example:34434".into(),
+            key_sealed: Some("sealed-key".into()),
+            ..Default::default()
+        };
+        save_device_bundle(
+            &settings,
+            Some("CERT-PEM".into()),
+            Some("DEVICE-CA".into()),
+            Some("CONTROL-CA".into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(crate::device::DEVICE_CERT)).unwrap(),
+            "CERT-PEM"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(crate::device::DEVICE_CA)).unwrap(),
+            "DEVICE-CA"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(crate::device::CONTROL_CA)).unwrap(),
+            "CONTROL-CA"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[device]"), "{text}");
+        let saved = crate::config::device_settings().unwrap();
+        assert_eq!(saved.control_url, settings.control_url);
+        assert_eq!(saved.device_id, "device");
+        assert_eq!(saved.key_sealed.as_deref(), Some("sealed-key"));
+        // 只更新提供的文件，其余保留
+        save_device_bundle(&saved, None, Some("NEW-CA".into()), None, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(crate::device::DEVICE_CA)).unwrap(),
+            "NEW-CA"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(crate::device::DEVICE_CERT)).unwrap(),
+            "CERT-PEM"
+        );
+        crate::config::TEST_PATH.with(|p| *p.borrow_mut() = None);
+        crate::config::clear_test_last();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_device_message_roundtrips_settings_and_files() {
+        let settings = crate::config::DeviceSettings {
+            control_url: "https://control.example:38443".into(),
+            tenant_id: "t".into(),
+            device_id: "d".into(),
+            relay_endpoint: "relay.example:34434".into(),
+            key_sealed: Some("sealed-key".into()),
+            audit_key_sealed: Some("sealed-audit".into()),
+            access_token_sealed: Some("sealed-token".into()),
+            token_expires_at_ms: Some(42),
+            ..Default::default()
+        };
+        let msg = ToAgent::SaveDevice {
+            settings: settings.clone(),
+            cert_pem: Some("cert".into()),
+            device_ca_pem: Some("ca".into()),
+            control_ca_pem: None,
+            reload: true,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        match serde_json::from_str::<ToAgent>(&json).unwrap() {
+            ToAgent::SaveDevice {
+                settings: got,
+                cert_pem,
+                device_ca_pem,
+                control_ca_pem,
+                reload,
+            } => {
+                assert_eq!(got, settings);
+                assert_eq!(cert_pem.as_deref(), Some("cert"));
+                assert_eq!(device_ca_pem.as_deref(), Some("ca"));
+                assert_eq!(control_ca_pem, None);
+                assert!(reload);
+            }
+            _ => panic!("SaveDevice decoded as the wrong message"),
         }
     }
 }

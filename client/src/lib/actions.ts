@@ -1,5 +1,7 @@
 // 跨组件的操作：连接、我的设备、重新打开关闭的会话、关闭窗口（先确认）、对本机的操作、全屏。
-import { api, toProblem, type HostAction, type QualitySettings, type SavedDevice } from "./api";
+import { api, toProblem, type AppInfo, type HostAction, type QualitySettings, type SavedDevice } from "./api";
+import { bestCodec } from "./codec";
+import { presetSettings } from "./presets";
 import { extensionResolution, followsScreen, type ExtensionChoice } from "./connection-form";
 import * as devices from "./devices";
 import { pageFullscreen } from "./keyboard-lock";
@@ -10,6 +12,30 @@ import { emptyDraft, isDesktop, selectedRelay, store, type Session } from "./sto
 import type { TerminalSession } from "./terminal";
 
 export { fmtCode } from "./devices";
+
+/** v11 网页控制台深链：`/console/?device=<uuid>` 加载后自动连上该设备（只触发一次）。 */
+let deepLinkDone = false;
+export function maybeOpenDeepLink(info: AppInfo) {
+  if (deepLinkDone || api.kind !== "web" || info.protocolVersion !== 11) return;
+  let wanted: string | null = null;
+  try {
+    wanted = new URLSearchParams(location.search).get("device");
+  } catch {
+    return;
+  }
+  if (!wanted) return;
+  const tryOpen = (left: number) => {
+    const codec = bestCodec(store.get().decoders);
+    const device = store.get().devices.find((d) => d.code === wanted);
+    if (!device || !codec) {
+      if (left > 0) setTimeout(() => tryOpen(left - 1), 200);
+      return;
+    }
+    deepLinkDone = true;
+    void openSession(device.code, device.quality ?? presetSettings(store.get().draft.preset, codec), { mode: "desktop" });
+  };
+  tryOpen(25);
+}
 
 /** 终端模块还在加载时也允许取消。每次尝试有独立标识，旧结果不能覆盖新草稿。 */
 type Pending = { session?: Session };
@@ -68,7 +94,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   // 从主页发起新连接，不沿用旧标签里临时切换的播放、被控端静音或防窥。标签内重连仍保留本次选择。
   if (dup) store.remove(dup.id);
   if (st.view !== "home") store.setView("home");
-  store.patchDraft({ code, pairing: opts.pairing ?? "", busy: true, error: null, mode });
+  store.patchDraft({ code, pairing: opts.pairing ?? "", busy: true, gate: null, error: null, mode });
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
   // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
   const saved = st.devices.find((d) => devices.sameDevice(d, id));
@@ -78,6 +104,10 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   try {
     s = new RemoteSession(target, code, settings, saved, opts.pairing, mode, extension);
     attempt.session = s;
+    s.onGate = (gate) => {
+      if (pending !== attempt) return;
+      store.patchDraft({ gate });
+    };
     await s.open();
   } catch (e) {
     if (pending === attempt) failConnect(e);
@@ -104,7 +134,7 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
   const st = store.get();
   if (st.draft.busy) return;
   if (st.view !== "home") store.setView("home");
-  store.patchDraft({ code, pairing: opts.pairing ?? "", busy: true, error: null, mode: "terminal" });
+  store.patchDraft({ code, pairing: opts.pairing ?? "", busy: true, gate: null, error: null, mode: "terminal" });
   // 和桌面会话一样：我的设备里有的带着上次的重连凭证、只认记着的对方公钥
   const saved = st.devices.find((d) => devices.sameDevice(d, { server: target.server, code }));
   // 终端（xterm.js）用到时才加载：不开终端的不用多下载它
@@ -116,6 +146,10 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
     if (pending !== attempt) return;
     s = new TerminalSession(target, code, saved, opts.pairing);
     attempt.session = s;
+    s.onGate = (gate) => {
+      if (pending !== attempt) return;
+      store.patchDraft({ gate });
+    };
     await s.open();
   } catch (e) {
     if (pending === attempt) failConnect(e);
@@ -132,7 +166,7 @@ function failConnect(e: unknown) {
   const error = toProblem(e);
   pending?.session?.dispose();
   pending = null;
-  store.patchDraft({ busy: false, error, pairing: "" });
+  store.patchDraft({ busy: false, gate: null, error, pairing: "" });
 }
 
 /** 放弃主页上正在进行的连接 */
@@ -141,7 +175,7 @@ export function cancelConnect() {
   const { session } = pending;
   pending = null;
   session?.dispose();
-  store.patchDraft({ busy: false, error: null, pairing: "" });
+  store.patchDraft({ busy: false, gate: null, error: null, pairing: "" });
 }
 
 /** 关闭标签：会话标签 = 断开连接（主页、多屏总览不能关） */
@@ -173,11 +207,16 @@ export async function loadDevices() {
     console.warn("can't load the saved devices", e);
     return null;
   });
-  // 读的时候控制台里可能已经记下了新连上的（很少见）：合在一起
+  // v11：设备列表来自控制面，是完整快照（登录账号变了不能保留上一个账号的设备）
+  const v11 = store.get().app?.protocolVersion === 11 || (api.kind === "desktop" && !!api.device);
   const now = store.get().devices;
-  const merged = list ? devices.sortDevices([...now, ...list.filter((d) => !now.some((x) => devices.sameDevice(x, d)))]) : now;
-  store.setDevices(merged.slice(0, devices.MAX_DEVICES), list !== null);
-  if (list && now.length > 0) saveDevices();
+  const merged = list
+    ? v11
+      ? devices.sortDevices(list)
+      : devices.sortDevices([...now, ...list.filter((d) => !now.some((x) => devices.sameDevice(x, d)))])
+    : now;
+  store.setDevices(merged.slice(0, devices.MAX_DEVICES), v11 ? false : list !== null);
+  if (list && !v11 && now.length > 0) saveDevices();
 }
 
 /** 保存：一次只存一份，存的时候取最新的列表（连续几次变化只存最后一次，也不会旧的盖掉新的） */

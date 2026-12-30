@@ -26,7 +26,7 @@
 //!
 //! # 端到端加密
 //!
-//! `connect` 发起会话时就带着握手的第一条消息（[`crate::secure::initiate`]，协议见 `airhand_proto::handshake`），
+//! `connect` 发起会话时就带着握手的第一条消息（[`crate::secure::initiate`]，协议见 `airhand_proto::intro`），
 //! 服务器批准之后在控制通道上做完（[`establish`]），之后每条通道的每一帧都是密文。本机的身份（[`Identity`]）由平台保存，
 //! 启动服务时给进来；被控端的公钥由界面保管（"我的设备"，和重连凭证一样，见 [`ConnectOptions::host_key`]）：
 //!
@@ -88,14 +88,13 @@ use std::time::Duration;
 use crate::direct;
 use crate::files::{Files, Provider, RemoteOffer};
 use crate::lanes::Router;
-use crate::secure::{self, Identity, InitiatorParams};
+use crate::secure::{self, Identity};
 use crate::tasks::OwnedTask;
 use crate::wire::{read_msg, write_msg};
 use airhand_proto::files::FileMsg;
 use airhand_proto::framing;
-use airhand_proto::handshake::{
-    ControllerIntro, DeviceAction, ExtensionPosition, PublicKey, RoutePolicy, SEAL_OVERHEAD,
-    SessionMode,
+use airhand_proto::intro::{
+    ControllerIntro, DeviceAction, ExtensionPosition, RoutePolicy, SEAL_OVERHEAD, SessionMode,
 };
 use airhand_proto::media;
 use airhand_proto::session::{
@@ -104,8 +103,9 @@ use airhand_proto::session::{
 };
 use airhand_proto::signal::{
     ClientMsg, DevicePresence, MAX_WATCHED_DEVICES, ResumeToken, ServerMsg, SessionGrant,
-    WatchedDevice, connect_outcome,
+    connect_outcome,
 };
+use airhand_proto::access::parse_scope_names;
 use airhand_proto::terminal::{MAX_INPUT, Resume, TermRequest, TermSize};
 use airhand_proto::{MAX_SIGNAL_MSG, Role};
 use anyhow::{Result, anyhow};
@@ -113,18 +113,54 @@ use bytes::Bytes;
 use quinn::{Connection, Endpoint};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, info, warn};
 
 use crate::net::{self, LinkConfig, Reconnect, Report};
 use crate::{Problem, ServerState};
+
+/// 每个会话等待 HostMsg::ToolResult 的 oneshot 表（req_id → 等待者）
+pub(crate) type ToolPending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<(), String>>>>>;
 pub use link::{Established, establish};
 pub use receiver::{FromHost, HostReceiver};
 pub use session::{AvailableTerminal, NoticeView, SessionEvent, SessionUi, UiClosed};
 
 /// 桌面版检查本机剪贴板变化的间隔
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
+
+fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let clean: String = s.chars().filter(|c| *c != '-').collect();
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(clean.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn format_uuid(b: &[u8; 16]) -> String {
+    let h = secure::hex(b);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+fn ready_result_from_close(reason: airhand_proto::signal::SessionCloseReason) -> Problem {
+    use airhand_proto::signal::SessionCloseReason as R;
+    match reason {
+        R::HostDenied => Problem::HostDenied,
+        R::PolicyDenied => Problem::PolicyDenied,
+        R::Timeout => Problem::ServerTimeout,
+        R::Revoked => Problem::Kicked,
+        R::Busy => Problem::HostBusy,
+        R::Expired => Problem::SessionEnded,
+        R::Transport => Problem::ServerLost { detail: "transport error".into() },
+        R::Replaced => Problem::SessionEnded,
+        R::Internal => Problem::failed("server internal error"),
+        R::Unknown(n) => Problem::failed(format!("session closed (reason {n})")),
+    }
+}
 
 /// 大块通道（剪贴板）最多排着这么多条：网络慢的时候再复制，丢掉的是这一次（之前排着的发完了就轮到下一次）
 const BULK_QUEUE: usize = 4;
@@ -202,12 +238,12 @@ pub enum Frontend {
     Browser,
 }
 
-/// 服务器通知：控制码为 `code` 的被控端重新上线了，在等它的会话（[`Problem::HostOffline`]）现在重连
-pub type HostOnline = Arc<dyn Fn(u32) + Send + Sync>;
+/// 服务器通知：目标设备（UUID）重新上线了，在等它的会话（[`Problem::HostOffline`]）现在重连
+pub type HostOnline = Arc<dyn Fn([u8; 16]) + Send + Sync>;
 
 struct DeviceWatch {
     generation: u32,
-    devices: Vec<WatchedDevice>,
+    devices: Vec<[u8; 16]>,
     notify: Arc<dyn Fn(&DevicePresence) + Send + Sync>,
 }
 
@@ -412,7 +448,23 @@ impl Command {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<SessionGrant, Problem>>>>>;
+struct PendingEntry {
+    tx: oneshot::Sender<Result<Vec<u8>, Problem>>,
+    /// 正在等结果的界面：收到 `ConnectPending` 时通知它显示「等待审批」
+    ui: Option<Arc<dyn SessionUi>>,
+    /// 收到审批过期时间（epoch ms）时更新，`open_link` 据此延长等待
+    deadline: watch::Sender<Option<u64>>,
+}
+type Pending = Arc<Mutex<HashMap<u32, PendingEntry>>>;
+
+/// 等待 `ServerMsg::SessionReady` / `SessionClosed` 的会话状态。
+/// 若服务器在 `ConnectResult` 之后立刻发来 `SessionReady`（早于 `open_link` 注册等待），
+/// 先记在 `Arrived` 里，`open_link` 取走时直接使用。
+enum ReadyWait {
+    Waiting(oneshot::Sender<Result<(), Problem>>),
+    Arrived(Result<(), Problem>),
+}
+type ReadyWaits = Arc<Mutex<HashMap<u64, ReadyWait>>>;
 
 /// 怎样连这台被控端（除了控制码），开始时的画质和声音。界面保管这些，下次连时带上。
 ///
@@ -429,9 +481,12 @@ pub struct ConnectOptions {
     /// 之前记下的被控端公钥（[`SessionInfo::host_key`]，64 位十六进制）：只认它（见模块说明的"端到端加密"）
     #[serde(default)]
     pub host_key: Option<String>,
-    /// 配对码（被控端要求配对时用户输入的，6 位数字）
+    /// 旧版配对码字段（v11 不使用，保留以兼容未迁移的界面）
     #[serde(default)]
     pub pairing: Option<String>,
+    /// v11 请求的 Scope 名称列表；空表示请求全部 Scope，由控制面策略决定实际授权
+    #[serde(default)]
+    pub scopes: Vec<String>,
     /// 开始时的画质：在端到端握手里交给被控端，它一开始就按这个建编码器
     #[serde(default)]
     pub settings: QualitySettings,
@@ -454,7 +509,7 @@ pub struct ConnectOptions {
     pub view_only: bool,
     /// 独立扩展屏会话；首次连接和重连都在握手中传入像素尺寸。
     #[serde(default)]
-    pub extension: Option<airhand_proto::handshake::ExtensionResolution>,
+    pub extension: Option<airhand_proto::intro::ExtensionResolution>,
     #[serde(default)]
     pub extension_position: Option<ExtensionPosition>,
 }
@@ -469,6 +524,7 @@ struct Live {
     router: Arc<Router>,
     tx: mpsc::Sender<ClientMsg>,
     pending: Pending,
+    ready: ReadyWaits,
     /// 一次粘贴经中转最多传多少（服务器在版本握手里说的，见 `airhand_proto::files`）
     file_limit: Option<u64>,
 }
@@ -476,6 +532,8 @@ struct Live {
 struct SessionHandle {
     tx: queue::Sender,
     terminal: bool,
+    /// 服务器要求结束这个会话时通知会话任务（带明确的关闭原因）
+    force: watch::Sender<Option<Problem>>,
     /// 大块通道（剪贴板）：编码好的消息
     bulk: mpsc::Sender<Bytes>,
     task: AbortHandle,
@@ -488,10 +546,29 @@ struct SessionHandle {
     mic: Mic,
     camera: crate::camera::Feed,
     files: Files,
+    /// 工具许可请求的回包（HostMsg::ToolResult）
+    tool_pending: ToolPending,
     /// 本机刚公告了文件、对方还没放好时扣住的输入（见 [`ControllerService::command`] 的输入）
     held: Arc<Mutex<Option<VecDeque<ControllerMsg>>>>,
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取，见 [`ControllerService::remote_files`]）
     remote: Arc<Mutex<Option<RemoteOffer>>>,
+}
+
+/// 会话任务结束或被中止时注销两个映射（Drop 在 abort 时也会执行）
+struct SessionCleanup {
+    inner: Arc<Inner>,
+    sid: u32,
+    server_session_id: u64,
+}
+
+impl Drop for SessionCleanup {
+    fn drop(&mut self) {
+        self.inner.sessions.lock().unwrap().remove(&self.sid);
+        let mut by_session = self.inner.by_session.lock().unwrap();
+        if by_session.get(&self.server_session_id) == Some(&self.sid) {
+            by_session.remove(&self.server_session_id);
+        }
+    }
 }
 
 /// 一个会话的麦克风
@@ -502,17 +579,28 @@ struct Mic {
 }
 
 struct Inner {
-    cfg: Arc<LinkConfig>,
+    /// 连接配置；用户令牌刷新后可在不断开现有会话的情况下替换，断线重连时使用新令牌
+    cfg: Mutex<Arc<LinkConfig>>,
     /// 本机的身份（端到端握手里的静态密钥）：被控端据此认出配对过的控制端
     identity: Identity,
     rt: Handle,
     live: Mutex<Option<Live>>,
     sessions: Mutex<HashMap<u32, SessionHandle>>,
+    /// 服务器会话 ID → 本地界面通道 `sid`（已建立的会话）
+    by_session: Mutex<HashMap<u64, u32>>,
     next_req: AtomicU32,
     next_sid: AtomicU32,
     host_online: HostOnline,
     /// 与具体的信令连接无关。替换订阅不等待网络；掉线期间只保留最后一份。
     devices: watch::Sender<Option<DeviceWatch>>,
+    /// 令牌刷新后唤醒正在退避等待的重连
+    token_wake: Notify,
+}
+
+impl Inner {
+    fn cfg(&self) -> Arc<LinkConfig> {
+        self.cfg.lock().unwrap().clone()
+    }
 }
 
 pub struct ControllerService {
@@ -547,18 +635,33 @@ impl ControllerService {
         identity: Identity,
     ) -> Self {
         let inner = Arc::new(Inner {
-            cfg,
+            cfg: Mutex::new(cfg),
             identity,
             rt: rt.clone(),
             live: Mutex::default(),
             sessions: Mutex::default(),
+            by_session: Mutex::default(),
             next_req: AtomicU32::new(0),
             next_sid: AtomicU32::new(0),
             host_online,
             devices: watch::Sender::new(None),
+            token_wake: Notify::new(),
         });
         let task = rt.spawn(run(inner.clone(), report));
         Self { inner, task }
+    }
+
+    /// 更新控制端用户令牌（登录/刷新后）：只影响之后的连接与断线重连，现有会话不受影响。
+    pub fn set_user_token(&self, token: Option<String>) {
+        let mut slot = self.inner.cfg.lock().unwrap();
+        let mut next = (**slot).clone();
+        if next.user_token == token {
+            return;
+        }
+        next.user_token = token;
+        *slot = Arc::new(next);
+        drop(slot);
+        self.inner.token_wake.notify_one();
     }
 
     /// 替换本服务器上订阅的设备。与等待重连的会话无关；空列表取消订阅。
@@ -566,7 +669,7 @@ impl ControllerService {
     pub fn watch_devices(
         &self,
         generation: u32,
-        devices: Vec<WatchedDevice>,
+        devices: Vec<[u8; 16]>,
         notify: impl Fn(&DevicePresence) + Send + Sync + 'static,
     ) -> Result<(), Problem> {
         if devices.len() > MAX_WATCHED_DEVICES {
@@ -580,8 +683,8 @@ impl ControllerService {
         Ok(())
     }
 
-    /// 连接控制码为 `code` 的被控端（用户输入的样子，允许空格 / 短横线）。
-    /// `opts`：重连凭证、记下的被控端公钥、配对码、开始时的画质和声音（见 [`ConnectOptions`]）
+    /// 连接目标设备（参数是设备 UUID `device_id`；v11 不再使用控制码）。
+    /// `opts`：请求 scope、开始时的画质和声音（见 [`ConnectOptions`]）
     pub async fn connect(
         &self,
         code: &str,
@@ -589,22 +692,16 @@ impl ControllerService {
         ui: Arc<dyn SessionUi>,
         frontend: Frontend,
     ) -> Result<SessionInfo, Problem> {
-        let code = airhand_proto::parse_code(code).ok_or(Problem::InvalidCode)?;
-        let pairing = match opts.pairing.as_deref().map(str::trim) {
-            None | Some("") => None,
-            Some(p) => Some(airhand_proto::parse_pairing(p).ok_or(Problem::PairingFailed)?),
+        let target = parse_uuid(code).ok_or(Problem::InvalidCode)?;
+        let scopes = if opts.scopes.is_empty() {
+            airhand_proto::access::ALL_SCOPES
+        } else {
+            parse_scope_names(&opts.scopes).map_err(Problem::failed)?
         };
-        let host_key = match opts.host_key.as_deref() {
-            None | Some("") => None,
-            Some(k) => {
-                Some(secure::unhex32(k).ok_or_else(|| Problem::failed("invalid saved host key"))?)
-            }
-        };
-        // 端到端握手的第一条消息随请求一起发给服务器，它转给被控端（见模块说明的"端到端加密"）。
-        // 开始时的画质和声音在介绍里：被控端一开始就按它建编码器，不用先按默认设置建一个再重建
+        let cfg = self.inner.cfg();
         let mut intro = secure::controller_intro(
-            &self.inner.cfg.name,
-            &self.inner.cfg.os,
+            &cfg.name,
+            &cfg.os,
             opts.settings,
             opts.audio,
             opts.view,
@@ -630,11 +727,11 @@ impl ControllerService {
             }
             _ => return Err(Problem::failed("conflicting session modes")),
         };
-        let (live, grant, link) = self
-            .open_link(code, host_key, pairing.as_deref(), opts.resume, &intro)
+        let (live, grant, link, force_relay) = self
+            .open_link(target, scopes, &intro, Some(ui.clone()))
             .await?;
         self.start_session(
-            code, live, grant, link, ui, frontend, intro.mode, opts.route,
+            target, live, grant, link, ui, frontend, intro.mode, opts.route, force_relay,
         )
     }
 
@@ -646,20 +743,22 @@ impl ControllerService {
         resume: Option<ResumeToken>,
         action: DeviceAction,
     ) -> Result<DeviceActionStatus, Problem> {
-        let code = airhand_proto::parse_code(code).ok_or(Problem::InvalidCode)?;
-        let key = secure::unhex32(host_key).ok_or(Problem::PairingRequired)?;
+        let target = parse_uuid(code).ok_or(Problem::InvalidCode)?;
+        let _ = host_key;
+        let cfg = self.inner.cfg();
         let mut intro = secure::controller_intro(
-            &self.inner.cfg.name,
-            &self.inner.cfg.os,
+            &cfg.name,
+            &cfg.os,
             QualitySettings::default(),
             false,
             Vec::new(),
             false,
         );
         intro.mode = SessionMode::DeviceAction(action);
+        let _ = resume;
         tokio::time::timeout(Duration::from_secs(20), async {
-            let (_, _, mut link) = self
-                .open_link(code, Some(key), None, resume, &intro)
+            let (_, _, mut link, _) = self
+                .open_link(target, airhand_proto::access::ALL_SCOPES, &intro, None)
                 .await?;
             match link.receiver.recv().await {
                 Ok(FromHost::Control(HostMsg::DeviceAction(status))) => Ok(status),
@@ -671,23 +770,14 @@ impl ControllerService {
         .unwrap_or(Err(Problem::HostUnresponsive))
     }
 
-    /// 普通会话和一次性设备操作使用相同的中转授权、公钥校验和端到端握手。
+    /// v11：请求控制面授权（返回 GrantTicket），等待被控端接受（SessionReady），再在控制通道发 ControllerIntro。
     async fn open_link(
         &self,
-        code: u32,
-        host_key: Option<PublicKey>,
-        pairing: Option<&str>,
-        resume: Option<ResumeToken>,
+        target: [u8; 16],
+        requested_scopes: u64,
         intro: &ControllerIntro,
-    ) -> Result<(Live, SessionGrant, Established), Problem> {
-        let (initiator, init) = secure::initiate(InitiatorParams {
-            code,
-            me: &self.inner.identity,
-            host_key,
-            pairing,
-            intro,
-        })
-        .map_err(Problem::failed)?;
+        ui: Option<Arc<dyn SessionUi>>,
+    ) -> Result<(Live, SessionGrant, Established, bool), Problem> {
         let live = self
             .inner
             .live
@@ -695,16 +785,34 @@ impl ControllerService {
             .unwrap()
             .clone()
             .ok_or(Problem::NotConnected)?;
+        let cfg = self.inner.cfg();
+        let grant_pubkey = cfg
+            .grant_public_key
+            .ok_or_else(|| Problem::failed("missing GrantTicket verification key"))?;
         let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
-        let (otx, orx) = oneshot::channel();
+        let epoch_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        };
+        let (otx, mut orx) = oneshot::channel::<Result<Vec<u8>, Problem>>();
+        let (deadline_tx, mut deadline_rx) = watch::channel::<Option<u64>>(None);
+        let ui_for_consent = ui.clone();
         {
             let mut pending = live.pending.lock().unwrap();
             if pending.len() >= 64 {
                 return Err(Problem::failed("too many pending connections"));
             }
-            pending.insert(req_id, otx);
+            pending.insert(
+                req_id,
+                PendingEntry {
+                    tx: otx,
+                    ui,
+                    deadline: deadline_tx,
+                },
+            );
         }
-        // Also remove cancelled requests, not just requests that time out.
         struct RequestGuard(Pending, u32);
         impl Drop for RequestGuard {
             fn drop(&mut self) {
@@ -715,32 +823,104 @@ impl ControllerService {
         live.tx
             .try_send(ClientMsg::Connect {
                 req_id,
-                code,
-                resume,
-                init,
+                target_device_id: target,
+                requested_scopes,
             })
             .map_err(|_| server_gone())?;
-        let grant = match tokio::time::timeout(Duration::from_secs(10), orx).await {
-            Ok(Ok(Ok(g))) => g,
-            Ok(Ok(Err(e))) => return Err(e),
-            Ok(Err(_)) => return Err(server_gone()),
-            Err(_) => {
-                live.pending.lock().unwrap().remove(&req_id);
-                return Err(Problem::ServerTimeout);
+        // 先等 10 秒；若服务器回 `ConnectPending`（等待管理员审批/主机同意），
+        // 按审批到期时间（再加 5 秒余量）延长等待，避免审批稍慢就超时。
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut deadline_open = true;
+        let ticket_bytes = loop {
+            tokio::select! {
+                r = &mut orx => match r {
+                    Ok(Ok(bytes)) => break bytes,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err(server_gone()),
+                },
+                changed = deadline_rx.changed(), if deadline_open => {
+                    if changed.is_err() {
+                        deadline_open = false;
+                    } else if let Some(exp) = *deadline_rx.borrow() {
+                        let left = exp.saturating_sub(epoch_ms()).max(1_000) + 5_000;
+                        let next = tokio::time::Instant::now() + Duration::from_millis(left);
+                        if next > deadline {
+                            deadline = next;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    live.pending.lock().unwrap().remove(&req_id);
+                    return Err(Problem::ServerTimeout);
+                }
             }
         };
-
-        // 在控制通道上做完握手：确认对方的身份、让对方确认本机
-        let link = establish(&live.router, &live.conn, grant.session_id, initiator)
+        let now_ms = epoch_ms();
+        let claims = secure::verify_grant(&ticket_bytes, &grant_pubkey, now_ms)
+            .map_err(|e| Problem::failed(format!("invalid GrantTicket: {e:#}")))?;
+        if claims.target_device_id != target {
+            return Err(Problem::failed("GrantTicket target does not match the requested device"));
+        }
+        if cfg.device_id != [0; 16] && claims.controller_device_id != cfg.device_id {
+            return Err(Problem::failed("GrantTicket controller does not match this device"));
+        }
+        if claims.flags & airhand_proto::access::GRANT_FLAG_HOST_CONSENT != 0
+            && let Some(ui) = &ui_for_consent
+        {
+            ui.host_consent_pending();
+        }
+        let session_id = claims.session_id;
+        let rrx: Option<oneshot::Receiver<Result<(), Problem>>> = {
+            let mut ready = live.ready.lock().unwrap();
+            match ready.remove(&session_id) {
+                Some(ReadyWait::Arrived(res)) => {
+                    res?;
+                    None
+                }
+                _ => {
+                    let (rtx, rrx) = oneshot::channel();
+                    ready.insert(session_id, ReadyWait::Waiting(rtx));
+                    Some(rrx)
+                }
+            }
+        };
+        if let Some(rrx) = rrx {
+            // 等待被控端接受（SessionReady）：至少 15 秒，最长等到 GrantTicket 的连接截止时间（上限 10 分钟）
+            let wait_ms = claims
+                .connect_deadline_ms
+                .saturating_sub(epoch_ms())
+                .max(15_000)
+                .min(600_000);
+            match tokio::time::timeout(Duration::from_millis(wait_ms), rrx).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => return Err(e),
+                Ok(Err(_)) => return Err(server_gone()),
+                Err(_) => {
+                    live.ready.lock().unwrap().remove(&session_id);
+                    return Err(Problem::ServerTimeout);
+                }
+            }
+        }
+        let initiator = secure::initiator_from_grant(intro.clone(), &target, &claims.grant_id);
+        let link = establish(&live.router, &live.conn, session_id, initiator)
             .await
             .map_err(|e| Problem::from_error(e, Problem::failed))?;
-        Ok((live, grant, link))
+        let force_relay =
+            claims.flags & airhand_proto::access::GRANT_FLAG_FORCE_RELAY != 0;
+        let grant = SessionGrant {
+            session_id,
+            host_name: String::new(),
+            host_os: String::new(),
+            resume: claims.grant_id,
+            observed: live.endpoint.local_addr().unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap()),
+        };
+        Ok((live, grant, link, force_relay))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn start_session(
         &self,
-        code: u32,
+        target: [u8; 16],
         live: Live,
         grant: SessionGrant,
         link: Established,
@@ -748,12 +928,15 @@ impl ControllerService {
         frontend: Frontend,
         session_mode: SessionMode,
         policy: RoutePolicy,
+        force_relay: bool,
     ) -> Result<SessionInfo, Problem> {
+        let policy = if force_relay { RoutePolicy::RelayOnly } else { policy };
         let (peer, safety) = (link.peer, link.safety.clone());
         let arrivals = Arc::new(Mutex::new(session::arrivals()));
 
         let sid = self.inner.next_sid.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = queue::channel();
+        let tool_pending: ToolPending = Arc::new(Mutex::new(HashMap::new()));
         let (bulk_tx, bulk_rx) = mpsc::channel(BULK_QUEUE);
         let (mic_tx, mic_rx) = mpsc::channel(MIC_QUEUE);
         let camera = crate::camera::Feed::new();
@@ -781,6 +964,13 @@ impl ControllerService {
         let (offers_tx, offers) = mpsc::channel(4);
         let answer = tx.clone();
         let diagnostics = direct::controller::Diagnostics::new(policy);
+        let direct_cert = match direct::tls::Cert::from_link(&self.inner.cfg()) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                warn!("direct path certificate unavailable: {e:#}");
+                None
+            }
+        };
         let direct = direct::controller::run(direct::controller::Session {
             diagnostics: diagnostics.clone(),
             endpoint: live.endpoint.clone(),
@@ -793,6 +983,9 @@ impl ControllerService {
             answer: Box::new(move |offer| {
                 let _ = answer.send(ControllerMsg::Direct(offer));
             }),
+            cert: direct_cert,
+            grant_id: grant.resume,
+            peer_device_id: Some(target),
         });
         let (mode, clipboard) = match frontend {
             Frontend::Desktop { clipboard, sync } => {
@@ -805,6 +998,8 @@ impl ControllerService {
             }
             Frontend::Browser => (session::Mode::Browser, None),
         };
+        let (force_tx, force_rx) = watch::channel::<Option<Problem>>(None);
+        let server_session_id = grant.session_id;
         let io = session::SessionIo {
             control: link.control,
             bulk: (link.bulk.0, bulk_rx, link.bulk.1),
@@ -824,6 +1019,8 @@ impl ControllerService {
             camera: (camera.clone(), link.camera),
             files: (files.clone(), files_task),
             remote: remote.clone(),
+            tool_pending: tool_pending.clone(),
+            forced_close: force_rx,
         };
         let registration = link.registration;
         let inner = self.inner.clone();
@@ -831,17 +1028,24 @@ impl ControllerService {
         // Hold the registry lock until insertion; a fast EOF must not remove a
         // not-yet-inserted entry and leave a dead handle behind.
         let mut sessions = self.inner.sessions.lock().unwrap();
+        self.inner.by_session.lock().unwrap().insert(server_session_id, sid);
         let handle = self.inner.rt.spawn(async move {
             // 会话结束或者被中止时随之注销
             let _registration = registration;
+            let inner = inner.clone();
+            let _cleanup = SessionCleanup {
+                inner: inner.clone(),
+                sid,
+                server_session_id,
+            };
             session::run(sid, io, tx2, rx).await;
-            inner.sessions.lock().unwrap().remove(&sid);
         });
         sessions.insert(
             sid,
             SessionHandle {
                 tx,
                 terminal,
+                force: force_tx,
                 bulk: bulk_tx,
                 task: handle.abort_handle(),
                 clipboard,
@@ -850,14 +1054,16 @@ impl ControllerService {
                 mic,
                 camera,
                 files,
+                tool_pending,
                 held: Arc::default(),
                 remote,
             },
         );
-        info!(sid, code, host = %grant.host_name, %safety, "session established");
+        let code = format_uuid(&target);
+        info!(sid, %code, host = %grant.host_name, %safety, "session established");
         Ok(SessionInfo {
             sid,
-            code: airhand_proto::format_code(code),
+            code,
             host_name: grant.host_name,
             host_os: grant.host_os,
             resume: grant.resume,
@@ -1161,6 +1367,51 @@ impl ControllerService {
         }
     }
 
+    /// Agent 工具执行前向被控端申请并校验 PermitToken（经中继 `PermitRequest` → 控制面签发）。
+    /// `scope` 是 `airhand_proto::access::scope_index` 的位序号。
+    pub async fn authorize_tool(
+        &self,
+        sid: u32,
+        tool: &str,
+        scope: u32,
+        args_digest: [u8; 32],
+    ) -> Result<(), Problem> {
+        let (req_id, pending, rx) = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let (tx, rx) = oneshot::channel();
+            s.tool_pending.lock().unwrap().insert(req_id, tx);
+            let msg = ControllerMsg::ToolPermit {
+                req_id,
+                tool: tool.to_string(),
+                scope,
+                args_digest,
+            };
+            if let Err(e) = s.tx.send(msg) {
+                s.tool_pending.lock().unwrap().remove(&req_id);
+                return Err(e);
+            }
+            (req_id, s.tool_pending.clone(), rx)
+        };
+        match tokio::time::timeout(Duration::from_secs(125), rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(Problem::failed(format!("tool permit denied: {e}"))),
+            Ok(Err(_)) => Err(Problem::failed("tool permit request cancelled")),
+            Err(_) => {
+                pending.lock().unwrap().remove(&req_id);
+                Err(Problem::failed("tool permit request timed out"))
+            }
+        }
+    }
+
+    /// 工具调用结束，通知被控端释放该 scope 的活动许可。
+    pub fn release_tool(&self, sid: u32, scope: u32) -> Result<(), Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        s.tx.send(ControllerMsg::ToolRelease { scope })
+    }
+
     /// 断开会话（[`Command::Disconnect`]）
     pub fn disconnect(&self, sid: u32) {
         if let Some(s) = self.inner.sessions.lock().unwrap().remove(&sid) {
@@ -1224,15 +1475,35 @@ async fn run(inner: Arc<Inner>, report: Report) {
         if let Some(live) = live {
             // 让所有等待中的连接请求立即失败
             live.pending.lock().unwrap().clear();
+            live.ready.lock().unwrap().clear();
         }
-        reconnect.end("controller", result).await;
+        let mut woke = false;
+        {
+            let wait = reconnect.end("controller", result);
+            tokio::pin!(wait);
+            tokio::select! {
+                _ = &mut wait => {}
+                _ = inner.token_wake.notified() => woke = true,
+            }
+        }
+        if woke {
+            // 令牌刷新了：不等退避，马上用新令牌重连
+            reconnect.reset_delay();
+        }
     }
 }
 
 async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
-    let sig = net::connect_signal(&inner.cfg, Role::Controller, None).await?;
+    // v11 控制端的第一条信令消息必须是 Authenticate（设备绑定的用户 JWT）。
+    // 取快照：重连期间令牌刷新不会影响这一次握手。
+    let cfg = inner.cfg();
+    let authenticate = ClientMsg::Authenticate {
+        user_token: cfg.user_token.clone().unwrap_or_default(),
+    };
+    let sig = net::connect_signal(&cfg, Role::Controller, Some(&authenticate)).await?;
     let (tx, mut rx) = mpsc::channel::<ClientMsg>(64);
     let pending: Pending = Arc::default();
+    let ready: ReadyWaits = Arc::default();
     // 被控端的通道、数据报按会话 ID 交给会话（见模块说明的"通道和数据报"）
     let (router, _router): (_, OwnedTask<()>) = Router::start(&sig.conn);
     *inner.live.lock().unwrap() = Some(Live {
@@ -1242,6 +1513,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
         router,
         tx,
         pending: pending.clone(),
+        ready: ready.clone(),
         file_limit: sig.file_limit,
     });
     report(ServerState::Connected);
@@ -1269,7 +1541,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
                 Ok(()) = devices.changed() => {
                     let current = devices.borrow_and_update();
                     let Some(w) = current.as_ref() else { continue };
-                    ClientMsg::WatchDevices { generation: w.generation, devices: w.devices.clone() }
+                    ClientMsg::WatchDevices { generation: w.generation, device_ids: w.devices.clone() }
                 }
             };
             write_msg(&mut send, &m).await?;
@@ -1285,13 +1557,75 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
                     grant,
                     error,
                 } => {
-                    if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
-                        let _ = tx.send(connect_outcome(grant, error).map_err(Problem::from));
+                    if let Some(entry) = pending.lock().unwrap().remove(&req_id) {
+                        let _ = entry.tx.send(connect_outcome(grant, error).map_err(Problem::from));
                     }
                 }
-                ServerMsg::HostOnline { code } => {
-                    info!(code, "a host we were waiting for is back");
-                    (inner.host_online)(code);
+                ServerMsg::ConnectPending {
+                    req_id,
+                    approval_id,
+                    expires_at_ms,
+                } => {
+                    info!(req_id, ?approval_id, expires_at_ms, "connection is waiting for approval");
+                    let entry = {
+                        let pending = pending.lock().unwrap();
+                        pending.get(&req_id).map(|e| (e.ui.clone(), e.deadline.clone()))
+                    };
+                    if let Some((ui, deadline)) = entry {
+                        let _ = deadline.send(Some(expires_at_ms));
+                        if let Some(ui) = ui {
+                            ui.connect_pending(&approval_id, expires_at_ms);
+                        }
+                    }
+                }
+                ServerMsg::SessionReady { session_id } => {
+                    let mut waiting = ready.lock().unwrap();
+                    match waiting.remove(&session_id) {
+                        Some(ReadyWait::Waiting(tx)) => {
+                            let _ = tx.send(Ok(()));
+                        }
+                        Some(ReadyWait::Arrived(_)) => {}
+                        None => {
+                            waiting.insert(session_id, ReadyWait::Arrived(Ok(())));
+                        }
+                    }
+                }
+                ServerMsg::SessionClosed {
+                    session_id,
+                    reason,
+                } => {
+                    let problem = ready_result_from_close(reason);
+                    let waiter = ready.lock().unwrap().remove(&session_id);
+                    match waiter {
+                        Some(ReadyWait::Waiting(tx)) => {
+                            let _ = tx.send(Err(problem));
+                        }
+                        Some(ReadyWait::Arrived(_)) => {}
+                        None => {
+                            // 已建立的会话：把明确的关闭原因发给会话任务，让它通知界面
+                            let sid = inner.by_session.lock().unwrap().get(&session_id).copied();
+                            let mut delivered = false;
+                            if let Some(sid) = sid
+                                && let Some(handle) = inner.sessions.lock().unwrap().get(&sid)
+                            {
+                                let _ = handle.force.send(Some(problem.clone()));
+                                delivered = true;
+                            }
+                            if delivered {
+                                info!(session_id, ?reason, "active session closed by the server");
+                            } else {
+                                debug!(session_id, ?reason, "session closed by the server");
+                                ready
+                                    .lock()
+                                    .unwrap()
+                                    .insert(session_id, ReadyWait::Arrived(Err(problem)));
+                            }
+                        }
+                    }
+                }
+                ServerMsg::HostOnline { target_device_id } => {
+                    info!(device = ?target_device_id, "a host we were waiting for is back");
+                    (inner.host_online)(target_device_id);
                 }
                 ServerMsg::DevicePresence(snapshot) => {
                     let notify = inner

@@ -103,7 +103,7 @@ data class Problem(
     companion object {
         private val FINAL = setOf(
             "kicked", "codeChanged", "hostKeyChanged", "pairingRequired", "pairingFailed", "pairingUnavailable", "peerIncompatible",
-            "extensionUnavailable",
+            "extensionUnavailable", "notEnrolled", "loginRequired", "notReady",
         )
 
         fun parse(o: JSONObject?): Problem = if (o == null) Problem("failed", "?") else Problem(
@@ -387,6 +387,9 @@ object Code {
 
     fun format(code: String): String = if (code.length == 6) code.substring(0, 3) + " " + code.substring(3) else code
 }
+
+/** 界面显示用的设备标识：v10 六位控制码格式化，v11 设备 UUID 取前 8 位。 */
+fun displayCode(code: String): String = if (Code.parse(code) != null) Code.format(code) else code.take(8)
 
 fun JSONObject.optStringOrNull(key: String): String? = if (has(key) && !isNull(key)) optString(key) else null
 

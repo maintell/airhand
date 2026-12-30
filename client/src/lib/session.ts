@@ -33,6 +33,7 @@ import {
   type InputEvent,
   type MouseMode,
   type Problem,
+  type ConnectionGate,
   type QualitySettings,
   type ResumeToken,
   type RouteStats,
@@ -143,7 +144,8 @@ const NO_SERVER_RETRY_MS = 5_000;
 const GIVE_UP = new Set<Problem["kind"]>([
   "codeNotFound", "rateLimited", "invalidCode", "kicked",
   "hostKeyChanged", "pairingRequired", "pairingFailed", "pairingUnavailable", "peerIncompatible",
-  "applicationUnavailable", "extensionUnavailable",
+  "applicationUnavailable", "extensionUnavailable", "approvalDenied", "approvalExpired",
+  "hostDenied", "policyDenied",
 ]);
 /** 与服务器（网页版还有控制端服务）的连接断了：等重新连上再试，不计入重试次数 */
 const NO_SERVER = new Set<Problem["kind"]>(["notConnected", "serverLost", "serverUnreachable", "consoleLost"]);
@@ -184,6 +186,10 @@ export class RemoteSession implements GamepadTarget {
   state: SessionState = "connecting";
   /** 上次断开的原因（显示时才变成文字，见 messages.ts） */
   closedReason: Problem | null = null;
+  /** v11：连接正在等待管理员审批或被控端本机同意 */
+  gate: ConnectionGate | null = null;
+  /** 主页正在进行的连接：把关卡状态同步到主页覆盖层 */
+  onGate: ((gate: ConnectionGate | null) => void) | null = null;
   sid: number | null = null;
   hostName = "";
   hostOs = "";
@@ -613,6 +619,8 @@ export class RemoteSession implements GamepadTarget {
     const view = this.extension ? [] : this.wantedView();
     this.placeCanvases(view.map((v) => v.display));
     this.sentView = null;
+    this.gate = null;
+    this.onGate?.(null);
     const clipboard = !this.viewOnly && this.clipboardSync;
     try {
       info = await this.link.connect(
@@ -636,10 +644,18 @@ export class RemoteSession implements GamepadTarget {
         this.view,
         onEvent,
         clipboard,
+        (gate) => {
+          if (!this.attempt.accepts(gen) || this.disposed) return;
+          this.gate = gate;
+          this.emit();
+          this.onGate?.(gate);
+        },
       );
     } catch (e) {
       // A Closed event already decided whether to retry. An old failure must
       // not overwrite that decision, or restart a deliberately declined call.
+      this.gate = null;
+      this.onGate?.(null);
       if (!this.attempt.accepts(gen) || this.disposed) return;
       throw e;
     } finally {
@@ -656,6 +672,8 @@ export class RemoteSession implements GamepadTarget {
     this.pairing = null;
     this.connectedOnce = true;
     this.sid = info.sid;
+    this.gate = null;
+    this.onGate?.(null);
     this.nativeFailures = 0;
     if (clipboard && this.viewOnly) this.command({ cmd: "clipboardSync", sid: info.sid, enabled: false });
     this.hostName = info.hostName;
@@ -773,9 +791,9 @@ export class RemoteSession implements GamepadTarget {
     this.connect().catch((e) => this.scheduleRetry(toProblem(e)));
   }
 
-  /** 服务器通知：控制码为 `code` 的被控端重新上线了 */
-  hostOnline(code: number) {
-    if (code !== this.codeNum || this.disposed) return;
+  /** 服务器通知：控制码（v10）或设备 UUID（v11）对应的被控端重新上线了 */
+  hostOnline(code: number | string) {
+    if ((Number(code) !== this.codeNum && String(code) !== this.code) || this.disposed) return;
     this.onlineAt = performance.now();
     if (this.state === "waiting") this.retryNow();
   }

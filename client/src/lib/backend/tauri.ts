@@ -8,6 +8,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
+  DeviceApi,
+  DeviceStatus,
   HostState,
   LocalHost,
   McpApi,
@@ -113,6 +115,19 @@ class DesktopConsole extends ConsoleLink implements Backend {
     status: () => invoke<McpStatus>("mcp_status"),
     setEnabled: (on) => invoke<McpStatus>("mcp_set_enabled", { on }),
     resetToken: () => invoke<McpStatus>("mcp_reset_token"),
+  };
+  readonly device: DeviceApi = {
+    status: () => invoke<DeviceStatus>("device_status"),
+    enroll: (opts) => invoke<DeviceStatus>("device_enroll", {
+      controlUrl: opts.controlUrl,
+      controlCaPem: opts.controlCaPem,
+      displayName: opts.displayName ?? null,
+    }),
+    cancelEnroll: () => invoke<DeviceStatus>("device_cancel_enroll"),
+    login: (email, password) => invoke<DeviceStatus>("device_login", { email, password }),
+    logout: () => invoke<DeviceStatus>("device_logout"),
+    refresh: () => invoke<DeviceStatus>("device_refresh"),
+    onChanged: (cb) => unlistenLater(listen<DeviceStatus>("device-changed", (e) => cb(e.payload))),
   };
 
   constructor() {

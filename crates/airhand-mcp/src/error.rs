@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 
 use airhand_link::Problem;
-use airhand_proto::handshake::Refusal;
 use airhand_proto::terminal::TermError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,14 +98,6 @@ pub fn map_term_error(e: TermError, detail: Option<String>, term: u32) -> ToolEr
         err.hint("check that the host allows remote terminal in Settings → This device")
     } else {
         err
-    }
-}
-
-/// `SessionMode` 握手里的拒绝（目前只用于把 TerminalUnavailable 的细节留下来）
-pub fn map_refusal(r: Refusal) -> ToolError {
-    match r {
-        Refusal::TerminalUnavailable => map_problem(Problem::TerminalUnavailable),
-        other => ToolError::new("connection_refused", format!("the host refused the session: {other:?}")),
     }
 }
 

@@ -346,6 +346,9 @@ class SettingsStore(context: Context) {
     }
 }
 
+/** v11 目标设备的本地分组键（SavedDevice.server）；不保存在 config 里。 */
+const val V11_SERVER = "v11"
+
 /** 同一个控制码在不同中转服务器上是不同设备。只在本机存储用，协议里仍然传六位码。 */
 fun deviceKey(server: String, code: String) = "${server.trim().lowercase()}/$code"
 
@@ -440,6 +443,30 @@ class DeviceStore internal constructor(primary: String, text: String?, private v
     }
 
     fun get(id: String): SavedDevice? = _flow.value.firstOrNull { it.id == id }
+
+    /** v11：用控制面 targets 完整替换本地设备列表里的目标设备（保留备注、偏好、最后连接时间）。 */
+    @Synchronized
+    fun syncV11(targets: List<DeviceTarget>) {
+        val old = _flow.value
+        val previous = old.filter { it.server == V11_SERVER }.associateBy { it.code }
+        val next = targets.map { t ->
+            val p = previous[t.deviceId]
+            SavedDevice(
+                code = t.deviceId,
+                alias = p?.alias,
+                hostName = t.displayName,
+                hostOs = t.os,
+                resume = null,
+                lastUsed = p?.lastUsed ?: 0,
+                hostKey = null,
+                swapCtrlCommand = p?.swapCtrlCommand ?: false,
+                autoPrivacy = p?.autoPrivacy ?: false,
+                autoHostMute = p?.autoHostMute ?: false,
+                server = V11_SERVER,
+            )
+        }
+        set(old.filter { it.server != V11_SERVER } + next)
+    }
 
     /** 连上了：记下（或者更新）这台设备。`hostKey` 是这次确认过的对方公钥（第一次连上、或者用户信任了新的身份） */
     @Synchronized

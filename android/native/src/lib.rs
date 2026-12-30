@@ -108,6 +108,24 @@ pub extern "system" fn Java_app_airhand_android_core_Native_checkFingerprint(
     new_string(&mut env, r)
 }
 
+/// v11 设备账号命令：`config` 是上次保存的设备设置 JSON，`cmd` 是命令 JSON；
+/// 返回 `{"ok":...}` 或 `{"err":Problem}`（见 `airhand_mobile::device::command`）。阻塞调用，应在后台线程调用。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_deviceCall(
+    mut env: JNIEnv,
+    _: JClass,
+    config: JString,
+    cmd: JString,
+) -> jstring {
+    let config = get_string(&mut env, &config).unwrap_or_default();
+    let cmd = get_string(&mut env, &cmd).unwrap_or_default();
+    let r = guard(
+        r#"{"err":{"kind":"failed","detail":"panic"}}"#.to_string(),
+        || airhand_mobile::device::command(&config, &cmd),
+    );
+    new_string(&mut env, Some(r))
+}
+
 // ───────────────────────────── 控制端 ─────────────────────────────
 
 #[unsafe(no_mangle)]

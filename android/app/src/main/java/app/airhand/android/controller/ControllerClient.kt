@@ -7,6 +7,7 @@ import android.util.Log
 import app.airhand.android.core.Native
 import app.airhand.android.core.Problem
 import app.airhand.android.core.ServerState
+import app.airhand.android.data.DeviceAccountStore
 import app.airhand.android.data.DeviceStore
 import app.airhand.android.data.SavedDevice
 import app.airhand.android.data.SettingsStore
@@ -29,11 +30,27 @@ import kotlin.concurrent.thread
  * 控制端与中转服务器的连接（Rust 的 `ControllerService`）：应用在前台、或者有会话时保持连接，
  * 掉线后 Rust 那边自动重连。应用退到后台、也没有会话一段时间后断开，省电。
  */
-class ControllerClient(private val settings: SettingsStore, val address: String, private val devices: DeviceStore) {
+/** v11 连接等待状态：等待管理员审批或等待被控端本机用户同意。 */
+data class ConnectPending(
+    val deviceId: String,
+    val kind: Kind,
+    val approvalId: String? = null,
+    val expiresAtMs: Long? = null,
+) {
+    enum class Kind { APPROVAL, HOST_CONSENT }
+}
+
+class ControllerClient(
+    private val settings: SettingsStore,
+    val address: String,
+    private val devices: DeviceStore,
+    private val account: DeviceAccountStore,
+) {
     private val lock = Any()
 
     @Volatile
     private var handle = 0L
+    private var cfgKey: String? = null
     private var foreground = false
     private var disposed = false
     private var users = 0
@@ -46,6 +63,10 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
 
     private val _server = MutableStateFlow<ServerState>(ServerState.Connecting)
     val server: StateFlow<ServerState> = _server.asStateFlow()
+
+    private val _pending = MutableStateFlow<ConnectPending?>(null)
+    /** 正在等待管理员审批或远端主机同意的连接 */
+    val pending: StateFlow<ConnectPending?> = _pending.asStateFlow()
 
     private val presence = DevicePresence(address)
     val devicePresence = presence.online
@@ -69,7 +90,6 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
     /** 与桌面和终端会话互不影响。即使页面重建，同一设备也只能有一个操作在途。 */
     suspend fun deviceAction(device: SavedDevice, action: DeviceAction): Problem? {
         if (!device.server.equals(address, ignoreCase = true)) return Problem("notConnected")
-        if (device.hostKey.isNullOrBlank()) return Problem("pairingRequired")
         val h = synchronized(lock) {
             if (handle == 0L || server.value != ServerState.Connected) return Problem("notConnected")
             if (device.code in _pendingActions.value) return Problem("hostBusy")
@@ -128,15 +148,32 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
 
     private fun startLocked() {
         if (disposed || handle != 0L) return
-        val s = settings.value.relay(address) ?: return
+        val acc = account.value
+        if (!acc.enrolled) {
+            _server.value = ServerState.Disconnected(Problem("notEnrolled"))
+            return
+        }
+        if (!acc.loggedIn) {
+            _server.value = ServerState.Disconnected(Problem("loginRequired"))
+            return
+        }
+        if (!acc.ready) {
+            _server.value = ServerState.Disconnected(Problem("notReady"))
+            return
+        }
+        val s = settings.value
+        val trust = if (acc.relayEndpoint.isNotBlank() && s.trustedServer == acc.relayEndpoint && s.trustedFp.isNotBlank()) {
+            JSONObject().put("server", acc.relayEndpoint).put("fp", s.trustedFp)
+        } else null
         val cfg = JSONObject()
-            .put("server", s.server)
-            .put("fingerprint", s.fingerprint)
-            .put("trust", s.trustJson())
-            .put("name", settings.deviceName())
+            .put("server", acc.relayEndpoint)
+            .put("fingerprint", acc.relayFingerprint)
+            .put("trust", trust ?: JSONObject.NULL)
+            .put("name", acc.displayName.ifBlank { settings.deviceName() })
             .put("os", osName())
-            // 本机的端到端加密身份：配对过的电脑靠它认出本机
             .put("identity", settings.identity())
+            .put("device", acc.toJson())
+        cfgKey = credentialKey(acc)
         val h = try {
             Native.ctlStart(cfg.toString())
         } catch (e: IllegalArgumentException) {
@@ -152,6 +189,24 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
             }
         }
         thread(name = "airhand-ctl-events", isDaemon = true) { pump(h) }
+    }
+
+    private fun credentialKey(acc: app.airhand.android.data.DeviceAccount): String =
+        listOf(
+            acc.deviceId, acc.tenantId, acc.accessToken.orEmpty(), acc.relayEndpoint,
+            acc.relayFingerprint, acc.grantPublicKey, acc.clientCertPem.hashCode().toString(),
+        ).joinToString("|")
+
+    /** 设备账号/令牌/中继配置变了：按需重建控制器连接（目标列表变化不需要重启）。 */
+    fun onAccountChanged() = synchronized(lock) {
+        val key = credentialKey(account.value)
+        if (key == cfgKey) {
+            refreshPresenceLocked()
+            return@synchronized
+        }
+        val wasRunning = handle != 0L || foreground
+        stopLocked()
+        if (wasRunning && foreground) startLocked() else refreshPresenceLocked()
     }
 
     private fun stopLocked() {
@@ -179,10 +234,27 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
                 "devicePresence" -> synchronized(lock) {
                     if (handle == h) presence.snapshot(e)
                 }
-                "hostOnline" -> _hostOnline.tryEmit(e.optInt("code").toString())
+                "hostOnline" -> _hostOnline.tryEmit(e.optString("deviceId"))
                 // 第一次连上服务器：记下它的证书指纹（不重新连接）
                 "serverTrust" -> synchronized(lock) {
-                    if (handle == h && e.optString("server") == address) settings.learnTrust(address, e.optString("fp"))
+                    if (handle == h) {
+                        val server = e.optString("server")
+                        if (server == address || server == account.value.relayEndpoint) settings.learnTrust(server, e.optString("fp"))
+                    }
+                }
+                "connectPending" -> _pending.value = ConnectPending(
+                    deviceId = e.optString("deviceId"),
+                    kind = ConnectPending.Kind.APPROVAL,
+                    approvalId = e.optString("approvalId"),
+                    expiresAtMs = e.optLong("expiresAtMs").takeIf { it > 0 },
+                )
+                "hostConsentPending" -> _pending.value = ConnectPending(
+                    deviceId = e.optString("deviceId"),
+                    kind = ConnectPending.Kind.HOST_CONSENT,
+                )
+                "connectSettled" -> {
+                    val p = _pending.value
+                    if (p != null && (p.deviceId == e.optString("deviceId") || e.optString("deviceId").isEmpty())) _pending.value = null
                 }
                 "identity" -> settings.learnIdentity(e.optString("key"))
             }

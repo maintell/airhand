@@ -6,11 +6,11 @@
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、GitHub 仓库、配置文件、快捷键、卸载（macOS）、退出 Airhand。
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { api, toProblem, type HostState, type McpStatus, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { api, toProblem, type DeviceStatus, type HostState, type McpStatus, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
 import { hostAction, trackAppearanceSave } from "../lib/actions";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
-import { problemText, updateProblemText } from "../lib/messages";
+import { errorText, problemText, updateProblemText } from "../lib/messages";
 import { localImage } from "../lib/local-image";
 import { OS } from "../lib/platform";
 import { normalizeFingerprint, validServer } from "../lib/server-config";
@@ -26,6 +26,7 @@ import {
   IconDownload,
   IconImage,
   IconInfo,
+  IconKey,
   IconLogOut,
   IconMonitor,
   IconMoon,
@@ -47,6 +48,7 @@ import { GlassSelect, LiquidChoices, useGlassNav } from "./LiquidGlass";
 const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings }[] = [
   { id: "general", label: "settings.general", icon: IconSettings },
   { id: "host", label: "settings.host", icon: IconMonitor },
+  { id: "device", label: "settings.device", icon: IconKey },
   { id: "server", label: "settings.server", icon: IconServer },
   { id: "updates", label: "settings.updates", icon: IconDownload },
   { id: "about", label: "settings.about", icon: IconInfo },
@@ -59,7 +61,9 @@ export function SettingsView() {
   const update = useStore((s) => s.update);
   const hasHost = !!api.host && !!host?.available;
   const hasUpdates = !!api.updates && !!update?.enabled;
-  const shown = SECTIONS.filter((s) => (s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : true));
+  const hasDevice = !!api.device;
+  const shown = SECTIONS.filter((s) => (s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates
+    : s.id === "device" ? hasDevice : s.id === "server" ? !hasDevice : true));
   // 这一部分没有了（例如网页版没有本机）：显示第一部分
   const section = shown.some((s) => s.id === current) ? current : "general";
   const nav = useGlassNav(section);
@@ -109,6 +113,7 @@ export function SettingsView() {
         <div className="settings-page">
           {section === "general" && <GeneralPage />}
           {section === "host" && host && <HostPage host={host} />}
+          {section === "device" && <DevicePage />}
           {section === "server" && <ServerPage />}
           {section === "updates" && update && <UpdatesPage u={update} />}
           {section === "about" && <AboutPage />}
@@ -428,6 +433,7 @@ export function AccessToggle({ viewOnly }: { viewOnly: boolean }) {
 
 function HostPage({ host }: { host: HostState }) {
   const t = useT();
+  const v11 = useStore((s) => s.app?.protocolVersion === 11);
   const awdl = host.pauseAwdl;
   const autostart = host.autostart;
   const waylandHint = useId();
@@ -564,7 +570,7 @@ function HostPage({ host }: { host: HostState }) {
         />
       )}
 
-      {running && (
+      {running && !v11 && (
         <Group title={t("settings.security")}>
           <Row title={t("host.code")} desc={t("security.codeHint")}>
             {host.code && <span className="row-value mono">{`${host.code.slice(0, 3)} ${host.code.slice(3)}`}</span>}
@@ -856,6 +862,245 @@ function VirtualDisplayGpuRow({ value }: { value: string }) {
         </button>
       </div>
     </div>
+  );
+}
+
+// ───────────────────────── 设备与账号（v11 桌面版） ─────────────────────────
+
+function DevicePage() {
+  const t = useT();
+  const status = useStore((s) => s.device);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [controlUrl, setControlUrl] = useState("");
+  const [caPem, setCaPem] = useState("");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [reEnroll, setReEnroll] = useState(false);
+  const urlId = useId();
+  const caId = useId();
+  const nameId = useId();
+  const emailId = useId();
+  const passwordId = useId();
+
+  useEffect(() => {
+    if (status?.controlUrl) setControlUrl(status.controlUrl);
+    if (status?.name) setName(status.name);
+  }, [status?.controlUrl, status?.name]);
+
+  const run = async (kind: string, action: () => Promise<DeviceStatus>) => {
+    if (busy) return null;
+    setBusy(kind);
+    setError(null);
+    try {
+      const next = await action();
+      store.setDevice(next);
+      return next;
+    } catch (e) {
+      setError(errorText(e));
+      return null;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (!status) {
+    return (
+      <>
+        <h1 className="page-title">{t("settings.device")}</h1>
+        <div className="loading"><span className="spinner tiny" /></div>
+      </>
+    );
+  }
+  const enrolled = status.enrolled;
+  const pending = !!status.pendingEnrollmentId;
+  const showForm = (!enrolled && !pending) || (enrolled && reEnroll && !pending);
+  const enroll = (e: FormEvent) => {
+    e.preventDefault();
+    if (!controlUrl.trim() || busy) return;
+    void run("enroll", () =>
+      api.device!.enroll({
+        controlUrl: controlUrl.trim(),
+        controlCaPem: caPem,
+        displayName: name.trim() || undefined,
+      }),
+    ).then((next) => {
+      if (next) setReEnroll(false);
+    });
+  };
+  const login = (e: FormEvent) => {
+    e.preventDefault();
+    if (!email.trim() || !password || busy) return;
+    void run("login", () =>
+      api.device!.login(email.trim(), password).then((next) => {
+        setPassword("");
+        return next;
+      }),
+    );
+  };
+  const expires = status.tokenExpiresAtMs
+    ? new Date(status.tokenExpiresAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : "";
+
+  return (
+    <>
+      <h1 className="page-title">{t("settings.device")}</h1>
+      {error && (
+        <div className="alert bad" role="alert">
+          <IconWarn size={16} /><span className="alert-text">{error}</span>
+        </div>
+      )}
+      {!error && status.lastError && (
+        <div className="alert bad" role="alert">
+          <IconWarn size={16} /><span className="alert-text">{status.lastError}</span>
+        </div>
+      )}
+      <Group title={t("device.title")}>
+        {enrolled && (
+          <>
+            <Row
+              title={t("device.name")}
+              desc={<>
+                {status.controlPlaneName && <span>{status.controlPlaneName}</span>}
+                {status.controlUrl && <span className="block mono">{status.controlUrl}</span>}
+              </>}
+            >
+              <span className="row-value">{status.name || "—"}</span>
+            </Row>
+            <Row title={t("device.deviceId")}>
+              <span className="row-value mono">{status.deviceId}</span>
+              <CopyButton text={status.deviceId ?? ""} />
+            </Row>
+            <Row
+              title={t("device.relay")}
+              desc={status.relayEndpoint ? <span className="mono">{status.relayEndpoint}</span> : t("device.relayMissing")}
+            >
+              <button type="button" className="ghost-btn small" disabled={!!busy}
+                onClick={() => void run("refresh", () => api.device!.refresh())}>
+                <IconRefresh size={14} />{t("device.refresh")}
+              </button>
+            </Row>
+            <Row
+              title={t("device.status")}
+              desc={pending
+                ? <span>{t("device.statusPending")}<span className="block mono">{status.pendingEnrollmentId}</span></span>
+                : t(status.ready ? "device.statusEnrolled" : "device.statusNotEnrolled")}
+            >
+              {pending && (
+                <button type="button" className="ghost-btn small" disabled={!!busy}
+                  onClick={() => void run("cancel", () => api.device!.cancelEnroll())}>
+                  {t("device.cancelEnroll")}
+                </button>
+              )}
+            </Row>
+          </>
+        )}
+        {!enrolled && pending && (
+          <Row
+            title={t("device.status")}
+            desc={<span>{t("device.waitingApproval")}<span className="block mono">{status.pendingEnrollmentId}</span></span>}
+          >
+            <button type="button" className="ghost-btn small" disabled={!!busy}
+              onClick={() => void run("cancel", () => api.device!.cancelEnroll())}>
+              {t("device.cancelEnroll")}
+            </button>
+          </Row>
+        )}
+        {showForm && (
+          <div className="row stack">
+            {enrolled && <p className="field-hint">{t("device.reEnrollHint")}</p>}
+            <form className="form" onSubmit={enroll}>
+              <div className="field">
+                <label className="field-label" htmlFor={urlId}>{t("device.controlUrl")}</label>
+                <input id={urlId} name="controlUrl" className="text-input mono" required value={controlUrl}
+                  placeholder={t("device.controlUrlPlaceholder")} spellCheck={false} autoComplete="off"
+                  disabled={!!busy} onChange={(e) => setControlUrl(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor={caId}>{t("device.caPem")}</label>
+                <textarea id={caId} name="controlCaPem" className="text-input mono" rows={4} value={caPem}
+                  placeholder={t("device.caPemPlaceholder")} spellCheck={false} autoComplete="off"
+                  disabled={!!busy} onChange={(e) => setCaPem(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor={nameId}>{t("device.name")}</label>
+                <input id={nameId} name="displayName" className="text-input" maxLength={64} value={name}
+                  placeholder={t("device.namePlaceholder")} autoComplete="off"
+                  disabled={!!busy} onChange={(e) => setName(e.target.value)} />
+              </div>
+              <div className="form-actions">
+                <button type="submit" className="primary-btn" disabled={!!busy || !controlUrl.trim()}>
+                  {busy === "enroll" ? t("device.enrolling") : t("device.enroll")}
+                </button>
+                {enrolled && (
+                  <button type="button" className="ghost-btn small" disabled={!!busy} onClick={() => setReEnroll(false)}>
+                    {t("confirm.cancel")}
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+        )}
+        {enrolled && !showForm && (
+          <div className="row">
+            <button type="button" className="text-btn" disabled={pending || !!busy} onClick={() => setReEnroll(true)}>
+              {t("device.reEnroll")}
+            </button>
+          </div>
+        )}
+      </Group>
+      <Group title={t("device.account")}>
+        {!enrolled ? (
+          <div className="row">
+            <div className="row-text"><div className="row-desc">{t("device.enrollFirst")}</div></div>
+          </div>
+        ) : status.loggedIn ? (
+          <Row
+            title={status.userDisplayName || status.userEmail || t("device.loggedInAs")}
+            desc={<>
+              {status.userDisplayName && status.userEmail && <span className="block">{status.userEmail}</span>}
+              {expires && <span className="block">{t("device.expiresAt", { time: expires })}</span>}
+            </>}
+          >
+            <button type="button" className="ghost-btn small" disabled={!!busy}
+              onClick={() => void run("logout", () => api.device!.logout())}>
+              <IconLogOut size={14} />{t("device.logout")}
+            </button>
+          </Row>
+        ) : (
+          <div className="row stack">
+            <form className="form" onSubmit={login}>
+              {status.sessionExpired && (
+                <div className="alert warn" role="status">
+                  <IconInfo size={16} /><span className="alert-text">{t("device.sessionExpired")}</span>
+                </div>
+              )}
+              <div className="field">
+                <label className="field-label" htmlFor={emailId}>{t("device.email")}</label>
+                <input id={emailId} name="email" type="email" className="text-input" required value={email}
+                  autoComplete="username" spellCheck={false} disabled={!!busy}
+                  onChange={(e) => setEmail(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor={passwordId}>{t("device.password")}</label>
+                <input id={passwordId} name="password" type="password" className="text-input" required value={password}
+                  autoComplete="current-password" disabled={!!busy}
+                  onChange={(e) => setPassword(e.target.value)} />
+              </div>
+              <div className="form-actions">
+                <button type="submit" className="primary-btn" disabled={!!busy || !email.trim() || !password}>
+                  {busy === "login" ? t("device.loggingIn") : t("device.login")}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </Group>
+      <Group title={t("device.connection")} foot={t("route.apply")}>
+        <RoutePreference />
+      </Group>
+    </>
   );
 }
 

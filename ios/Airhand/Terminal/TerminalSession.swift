@@ -123,7 +123,7 @@ final class TerminalSession {
         saved = app.devices.get(deviceKey(client.address, code))
         resume = saved?.resume.isEmpty == false ? saved?.resume : nil
         hostKey = saved?.hostKey
-        hostName = saved?.title ?? Code.format(code)
+        hostName = saved?.title ?? deviceDisplayCode(code)
         hostOs = saved?.hostOs ?? ""
         let font = min(max(app.settings.terminalFont, Self.fontRange.lowerBound), Self.fontRange.upperBound)
         fontSize = font
@@ -278,7 +278,7 @@ final class TerminalSession {
             case .connected:
                 if client.handle != 0 { return nil }
             case .disconnected(let reason):
-                if !connectedOnce && ["incompatible", "certMismatch", "failed"].contains(reason.kind) { return reason }
+                if !connectedOnce && ["incompatible", "certMismatch", "failed", "notEnrolled", "loginRequired", "notReady"].contains(reason.kind) { return reason }
                 if Date().timeIntervalSince(start) > limit { return reason }
             case .connecting:
                 if Date().timeIntervalSince(start) > limit { return Problem(kind: "serverTimeout") }

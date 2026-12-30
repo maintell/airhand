@@ -6,6 +6,7 @@
 //!   界面的线程用 `poll*` 阻塞地取（见 [`queue`]）。
 
 pub mod ctl;
+pub mod device;
 pub mod files;
 pub mod host;
 pub mod queue;

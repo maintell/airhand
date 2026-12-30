@@ -40,7 +40,7 @@ pub struct HostStatus {
     pub code: Option<u32>,
     /// 正在控制本机的控制端
     pub controllers: Vec<Controller>,
-    /// 配对码（6 位数字，见 `airhand_proto::handshake` 的"配对"）。`None`：还不知道（被控端还没启动、托盘还没连上服务里的被控端）
+    /// 配对码（6 位数字，见 `airhand_proto::intro` 的"配对"）。`None`：还不知道（被控端还没启动、托盘还没连上服务里的被控端）
     #[serde(default)]
     pub pairing: Option<String>,
     /// 有人多次输错配对码，配对暂停了：本机用户换一个配对码才恢复
@@ -131,7 +131,7 @@ pub struct ServiceStatus {
 pub struct Controller {
     pub session_id: u64,
     pub peer: Peer,
-    /// 端到端握手之后才有：安全码（控制端显示的是同一个，见 `airhand_proto::handshake`）
+    /// 端到端握手之后才有：安全码（控制端显示的是同一个，见 `airhand_proto::intro`）
     #[serde(default)]
     pub safety: Option<String>,
     /// 开的是远程终端（不看画面，见 `host::terminal`）

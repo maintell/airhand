@@ -111,6 +111,14 @@ enum Native {
     static func filesClose(_ file: Int64) { ah_files_close(file) }
     static func filesReady(_ key: Int64) { ah_files_ready(key) }
 
+    // ── v11 设备账号 ──
+
+    /// 设备注册、登录、刷新、续期等阻塞命令（在后台队列调用）
+    static func deviceCall(_ settingsJson: String, _ cmdJson: String) -> String {
+        initialize()
+        return take(ah_device_call(settingsJson, cmdJson)) ?? #"{"err":{"kind":"failed","detail":"null"}}"#
+    }
+
     // ── 被控端 ──
 
     static func hostStart(_ cfg: String) throws -> Int64 {

@@ -2,6 +2,16 @@ import Foundation
 import Observation
 import UIKit
 
+/// v11 连接等待状态：等待管理员审批或等待被控端本机用户同意。
+struct ConnectPending: Equatable {
+    enum Kind: Equatable { case approval, hostConsent }
+
+    var deviceId: String
+    var kind: Kind
+    var approvalId: String? = nil
+    var expiresAtMs: Int64? = nil
+}
+
 /// 控制端与中转服务器的连接（Rust 的 `ControllerService`）：应用在前台、或者有会话时保持连接，
 /// 掉线后 Rust 那边自动重连。应用退到后台、也没有会话一段时间后断开，省电。
 @Observable
@@ -9,6 +19,8 @@ final class ControllerClient {
     let address: String
     private(set) var server: ServerState = .connecting
     private(set) var deviceWatch: DeviceWatch
+    /// 正在等待管理员审批或远端主机同意
+    private(set) var pending: ConnectPending?
     /// 设置不完整（没有服务器地址）等启动失败的原因
     private(set) var startError: String?
 
@@ -19,14 +31,18 @@ final class ControllerClient {
     @ObservationIgnored private var users = 0
     @ObservationIgnored private var stopWork: DispatchWorkItem?
     @ObservationIgnored private let settings: () -> AppSettings
+    @ObservationIgnored private let account: () -> DeviceAccount
     @ObservationIgnored private let learnTrust: (String, String) -> Void
     @ObservationIgnored private var hostOnlineHandlers: [UUID: (String) -> Void] = [:]
     @ObservationIgnored private var serverHandlers: [UUID: (ServerState) -> Void] = [:]
+    @ObservationIgnored private var cfgKey: String?
 
-    init(address: String, settings: @escaping () -> AppSettings, learnTrust: @escaping (String, String) -> Void) {
+    init(address: String, settings: @escaping () -> AppSettings, account: @escaping () -> DeviceAccount,
+         learnTrust: @escaping (String, String) -> Void) {
         self.address = address
         deviceWatch = DeviceWatch(server: address)
         self.settings = settings
+        self.account = account
         self.learnTrust = learnTrust
     }
 
@@ -111,15 +127,33 @@ final class ControllerClient {
     private func start() {
         lock.lock()
         if disposed || _handle != 0 { lock.unlock(); return }
+        let acc = account()
         let s = settings()
-        guard let relay = s.relay(address), !address.isEmpty else {
+        cfgKey = credentialKey(acc)
+        guard acc.enrolled else {
             lock.unlock()
-            setState(.disconnected(Problem(kind: "failed", detail: L.t("server_not_set"))), error: L.t("server_not_set"))
+            setState(.disconnected(Problem(kind: "notEnrolled")), error: nil)
             return
         }
+        guard acc.loggedIn else {
+            lock.unlock()
+            setState(.disconnected(Problem(kind: "loginRequired")), error: nil)
+            return
+        }
+        guard acc.ready else {
+            lock.unlock()
+            setState(.disconnected(Problem(kind: "notReady")), error: nil)
+            return
+        }
+        let trust: Any = { () -> Any in
+            guard let server = s.v11TrustServer, server == acc.relayEndpoint, let fp = s.v11TrustFp, !fp.isEmpty else { return NSNull() }
+            return ["server": server, "fp": fp]
+        }()
+        let name = acc.displayName.trimmingCharacters(in: .whitespaces).isEmpty ? AppModel.deviceName(s) : acc.displayName
         let cfg: JSON = [
-            "server": relay.server, "fingerprint": relay.fingerprint, "trust": relay.trustJson,
-            "name": AppModel.deviceName(s), "os": AppModel.osName, "identity": IdentityStore.load() ?? NSNull(),
+            "server": acc.relayEndpoint, "fingerprint": acc.relayFingerprint, "trust": trust,
+            "name": name, "os": AppModel.osName, "identity": IdentityStore.load() ?? NSNull(),
+            "device": acc.json,
         ]
         do {
             let h = try Native.ctlStart(Json.string(cfg))
@@ -137,11 +171,32 @@ final class ControllerClient {
         }
     }
 
+    private func credentialKey(_ acc: DeviceAccount) -> String {
+        [acc.deviceId, acc.tenantId, acc.accessToken ?? "", acc.relayEndpoint, acc.relayFingerprint,
+         acc.grantPublicKey, acc.clientCertPem].joined(separator: "|")
+    }
+
+    /// 设备账号/令牌/中继配置变了：按需重建控制器连接（目标列表变化不需要重启）。
+    func onAccountChanged() {
+        lock.lock()
+        if disposed { lock.unlock(); return }
+        let key = credentialKey(account())
+        if key == cfgKey {
+            lock.unlock()
+            return
+        }
+        let active = foreground || users > 0
+        lock.unlock()
+        stop()
+        if active { start() }
+    }
+
     private func stop() {
         lock.lock()
         let h = _handle
         _handle = 0
         _state = .connecting
+        cfgKey = nil
         lock.unlock()
         if h != 0 {
             DispatchQueue.global().async { Native.ctlStop(h) }
@@ -149,6 +204,7 @@ final class ControllerClient {
         DispatchQueue.main.async {
             guard self.handle == 0 else { return }
             self.server = .connecting
+            self.pending = nil
             _ = self.deviceWatch.setConnected(false)
         }
     }
@@ -164,6 +220,7 @@ final class ControllerClient {
             guard self.handle == h else { return }
             self.server = s
             self.startError = error
+            if !s.isConnected { self.pending = nil }
             self.sendWatch(self.deviceWatch.setConnected(s.isConnected))
         }
     }
@@ -180,13 +237,38 @@ final class ControllerClient {
                     self.deviceWatch.apply(e)
                 }
             case "hostOnline":
-                let code = String(e.int("code") ?? 0)
+                let id = e.str("deviceId") ?? ""
                 lock.lock(); let handlers = Array(hostOnlineHandlers.values); lock.unlock()
-                handlers.forEach { $0(code) }
+                handlers.forEach { $0(id) }
+            case "connectPending":
+                let p = ConnectPending(
+                    deviceId: e.str("deviceId") ?? "",
+                    kind: .approval,
+                    approvalId: e.str("approvalId").flatMap { $0.isEmpty ? nil : $0 },
+                    expiresAtMs: (e["expiresAtMs"] as? NSNumber).flatMap { $0.int64Value > 0 ? $0.int64Value : nil })
+                DispatchQueue.main.async {
+                    guard self.handle == h else { return }
+                    self.pending = p
+                }
+            case "hostConsentPending":
+                let p = ConnectPending(deviceId: e.str("deviceId") ?? "", kind: .hostConsent)
+                DispatchQueue.main.async {
+                    guard self.handle == h else { return }
+                    self.pending = p
+                }
+            case "connectSettled":
+                let id = e.str("deviceId") ?? ""
+                DispatchQueue.main.async {
+                    guard self.handle == h else { return }
+                    if let p = self.pending, p.deviceId == id || id.isEmpty { self.pending = nil }
+                }
             case "serverTrust":
-                if e.str("server") == address, let fp = e.str("fp") {
-                    DispatchQueue.main.async {
-                        if self.handle == h { self.learnTrust(self.address, fp) }
+                if let server = e.str("server"), let fp = e.str("fp") {
+                    let acc = account()
+                    if server == address || server == acc.relayEndpoint {
+                        DispatchQueue.main.async {
+                            if self.handle == h { self.learnTrust(server, fp) }
+                        }
                     }
                 }
             case "identity":

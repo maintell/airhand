@@ -19,6 +19,7 @@ fn env() -> McpEnv {
         devices: vec![],
         version: "0.5.8".into(),
         session_guard: None,
+        token_watch: None,
     }
 }
 fn echo(_: Arc<airhand_mcp::peer::PeerManager>, args: Value, _: airhand_mcp::cancel::Cancel) -> BoxFuture<ToolResult<ToolOutput>> {

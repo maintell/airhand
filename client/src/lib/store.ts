@@ -4,7 +4,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { api } from "./api";
 import { decoderSupport } from "./codec";
-import type { AppInfo, Codec, HostState, Problem, QualitySettings, Relay, RoutePolicy, SavedDevice, ServerConfig, ServerState, SessionLink, UpdateStatus } from "./api";
+import type { AppInfo, Codec, ConnectionGate, DeviceStatus, HostState, Problem, QualitySettings, Relay, RoutePolicy, SavedDevice, ServerConfig, ServerState, SessionLink, UpdateStatus } from "./api";
 import type { ExtensionChoice, ResolutionDraft } from "./connection-form";
 import { fmtCode, sameDevice } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
@@ -25,7 +25,7 @@ export const isDesktop = (s: Session): s is RemoteSession => s.kind === "desktop
 export type View = "home" | "grid" | "settings" | string;
 
 /** 设置页的各部分 */
-export type SettingsSection = "general" | "host" | "server" | "updates" | "about";
+export type SettingsSection = "general" | "host" | "device" | "server" | "updates" | "about";
 
 /** 主页上"连接"里正在输入的内容（切到别的标签再回来时还在） */
 export interface Draft {
@@ -38,6 +38,8 @@ export interface Draft {
   resolution: ResolutionDraft;
   resolutionError: boolean;
   busy: boolean;
+  /** v11：主页发起连接时正在等待管理员审批或被控端本机同意（覆盖层显示等待状态） */
+  gate: ConnectionGate | null;
   /** 保存类型而不是文字：切换语言后错误提示也跟着变 */
   error: Problem | null;
 }
@@ -105,6 +107,8 @@ interface State {
   app: AppInfo | null;
   /** 本机的被控端（桌面版）；网页版、还没读到时为 null */
   host: HostState | null;
+  /** v11 控制面设备身份与登录状态（桌面版）；网页版、还没读到或旧后端为 null */
+  device: DeviceStatus | null;
   /** 自动更新（桌面版）；网页版、还没读到时为 null */
   update: UpdateStatus | null;
   decoders: Codec[];
@@ -222,6 +226,7 @@ export const emptyDraft = (): Draft => ({
   resolution: { local: true, width: "", height: "" },
   resolutionError: false,
   busy: false,
+  gate: null,
   error: null,
 });
 
@@ -243,6 +248,7 @@ let state: State = {
   savingServers: false,
   app: null,
   host: null,
+  device: null,
   update: null,
   ...decoderSupport([], api.kind === "desktop" ? injected.__AIRHAND_METAL_CODECS__ : undefined),
   immersive: false,
@@ -388,6 +394,7 @@ export const store = {
   selectServer,
   setSavingServers: (savingServers: boolean) => set({ savingServers }),
   setHost: (host: HostState) => set({ host }),
+  setDevice: (device: DeviceStatus) => set({ device }),
   setUpdate: (update: UpdateStatus) => set({ update }),
   setWebDecoders: (web: Codec[]) => set(decoderSupport(web, state.nativeDecoders)),
   setConsoleHidden: (consoleHidden: boolean) => {

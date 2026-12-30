@@ -23,7 +23,7 @@
 //!   控制码、服务器设置、开机自动启动、界面语言、我的设备、记下的服务器指纹从删掉之前的内容接着用，不会丢。
 //! * 没有设置服务器证书指纹时，第一次连上服务器时记下它的指纹（`[server_trust]`，见 [`FileTrust`]），
 //!   之后证书变了就拒绝连接。
-//! * 端到端加密（见 `airhand_proto::handshake`）：本机作为被控端的身份密钥和配对码（`[host]`）、配对过的控制端
+//! * 端到端加密（见 `airhand_proto::intro`）：本机作为被控端的身份密钥和配对码（`[host]`）、配对过的控制端
 //!   （`[[paired]]`）、控制台的身份密钥（`[controller]`，Windows 上每个账户一把），也都在这个文件里，
 //!   密钥和配对码加密保存（见 [`secret`]）。
 
@@ -85,6 +85,198 @@ const fn fingerprint_is_valid(s: &str) -> bool {
 
 /// 产品版本
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 控制台协议版本：桌面客户端只使用 v11（设备 UUID、控制面身份、无控制码/配对）
+pub const PROTOCOL_VERSION: u32 = 11;
+
+/// 控制面签发的 v11 设备身份与运行时配置（`config.toml` 的 `[device]` 表）。
+///
+/// 证书、设备 CA、控制面 CA 是公开材料，按路径存放在配置文件同目录；
+/// 设备私钥、端点审计种子和登录令牌用 [`secret`] 加密保存在表里（Windows 上是 DPAPI）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceSettings {
+    pub control_url: String,
+    pub tenant_id: String,
+    pub device_id: String,
+    pub relay_endpoint: String,
+    pub relay_fingerprint: String,
+    pub grant_public_key: String,
+    pub control_plane_name: String,
+    pub name: String,
+    pub cert_path: String,
+    pub device_ca_path: String,
+    pub control_ca_path: String,
+    /// 设备私钥（PEM，加密保存）
+    pub key_sealed: Option<String>,
+    /// 端点签名审计的 Ed25519 种子（32 字节，加密保存）
+    pub audit_key_sealed: Option<String>,
+    /// 控制端用户令牌（加密保存；过期后不使用）
+    pub access_token_sealed: Option<String>,
+    pub token_expires_at_ms: Option<i64>,
+    pub user_email: Option<String>,
+    pub user_display_name: Option<String>,
+}
+
+impl DeviceSettings {
+    pub fn enrolled(&self) -> bool {
+        !self.device_id.is_empty() && !self.tenant_id.is_empty() && !self.control_url.is_empty()
+    }
+
+    /// 可以连中继：设备身份、证书和运行时中继配置都齐全
+    pub fn ready(&self) -> bool {
+        self.enrolled() && !self.relay_endpoint.is_empty()
+    }
+}
+
+/// 读取 `[device]`。没有这一段（或还是旧版 `[[device]]` 我的设备数组）时返回 `None`。
+pub fn device_settings() -> Option<DeviceSettings> {
+    let doc: DocumentMut = read_text()?.parse().ok()?;
+    let table = doc.get("device")?.as_table_like()?;
+    let text = |key: &str| {
+        table
+            .get(key)
+            .and_then(Item::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let path_or = |key: &str, default: &str| text(key).unwrap_or_else(|| default.to_string());
+    Some(DeviceSettings {
+        control_url: text("control_url")
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_string(),
+        tenant_id: text("tenant_id").unwrap_or_default(),
+        device_id: text("device_id").unwrap_or_default(),
+        relay_endpoint: text("relay_endpoint").unwrap_or_default(),
+        relay_fingerprint: text("relay_fingerprint").unwrap_or_default(),
+        grant_public_key: text("grant_public_key").unwrap_or_default(),
+        control_plane_name: text("control_plane_name").unwrap_or_default(),
+        name: text("name").unwrap_or_default(),
+        cert_path: path_or("cert_path", "device-cert.pem"),
+        device_ca_path: path_or("device_ca_path", "device-ca.pem"),
+        control_ca_path: path_or("control_ca_path", "control-ca.pem"),
+        key_sealed: text("key_pem"),
+        audit_key_sealed: text("audit_key"),
+        access_token_sealed: text("access_token"),
+        token_expires_at_ms: table.get("token_expires_at_ms").and_then(Item::as_integer),
+        user_email: text("user_email"),
+        user_display_name: text("user_display_name"),
+    })
+}
+
+/// 写入整个 `[device]` 表（覆盖旧表；旧版 `[[device]]` 我的设备数组同时移除）。
+pub fn save_device_settings(d: &DeviceSettings) -> Result<()> {
+    edit(|doc| {
+        if doc.contains_key("device") {
+            doc.remove("device");
+        }
+        let mut t = toml_edit::Table::new();
+        t["control_url"] = toml_edit::value(&d.control_url);
+        t["tenant_id"] = toml_edit::value(&d.tenant_id);
+        t["device_id"] = toml_edit::value(&d.device_id);
+        t["relay_endpoint"] = toml_edit::value(&d.relay_endpoint);
+        t["relay_fingerprint"] = toml_edit::value(&d.relay_fingerprint);
+        t["grant_public_key"] = toml_edit::value(&d.grant_public_key);
+        t["control_plane_name"] = toml_edit::value(&d.control_plane_name);
+        t["name"] = toml_edit::value(&d.name);
+        t["cert_path"] = toml_edit::value(&d.cert_path);
+        t["device_ca_path"] = toml_edit::value(&d.device_ca_path);
+        t["control_ca_path"] = toml_edit::value(&d.control_ca_path);
+        if let Some(v) = &d.key_sealed {
+            t["key_pem"] = toml_edit::value(v);
+        }
+        if let Some(v) = &d.audit_key_sealed {
+            t["audit_key"] = toml_edit::value(v);
+        }
+        if let Some(v) = &d.access_token_sealed {
+            t["access_token"] = toml_edit::value(v);
+        }
+        if let Some(v) = d.token_expires_at_ms {
+            t["token_expires_at_ms"] = toml_edit::value(v);
+        }
+        if let Some(v) = &d.user_email {
+            t["user_email"] = toml_edit::value(v);
+        }
+        if let Some(v) = &d.user_display_name {
+            t["user_display_name"] = toml_edit::value(v);
+        }
+        doc["device"] = Item::Table(t);
+        Ok(())
+    })
+}
+
+/// 配置文件同目录下的文件（`[device]` 里的相对路径，允许绝对路径）
+pub fn device_file(relative: &str) -> Option<PathBuf> {
+    let p = Path::new(relative);
+    if p.is_absolute() {
+        return Some(p.to_path_buf());
+    }
+    path().and_then(|c| c.parent().map(|dir| dir.join(p)))
+}
+
+/// 桌面端当前是否已有可用的 v11 设备身份（enroll 审批完成并拿到中继配置）
+pub fn v11_ready() -> bool {
+    device_settings().is_some_and(|d| d.ready())
+}
+
+/// 封装/解开设备私钥、审计种子和登录令牌
+pub fn seal_device_secret(data: &[u8], kind: secret::Kind) -> Result<String> {
+    secret::seal_bytes(data, kind)
+}
+
+pub fn open_device_secret(text: &str, kind: secret::Kind) -> Result<Vec<u8>> {
+    secret::open_bytes(text, kind)
+}
+
+/// 为所有用户安装时，设备私钥/审计种子要同时被 SYSTEM 服务里的被控端和用户托盘解开：
+/// Windows 上用本机范围的 DPAPI，其余情况用当前账户。登录令牌始终按当前账户加密。
+pub fn set_device_secret_machine_scope(on: bool) {
+    #[cfg(windows)]
+    DEVICE_MACHINE_SCOPE.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+#[cfg(windows)]
+static DEVICE_MACHINE_SCOPE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn device_secret_machine_scope() -> bool {
+    DEVICE_MACHINE_SCOPE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn parse_uuid16(s: &str) -> Option<[u8; 16]> {
+    let clean: String = s.chars().filter(|c| *c != '-').collect();
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(clean.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn parse_grant_key(s: &str) -> Option<[u8; 32]> {
+    use base64::Engine as _;
+    let s = s.trim();
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        return Some(out);
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(s))
+        .ok()?;
+    bytes.try_into().ok()
+}
 
 /// 配置文件名
 #[cfg_attr(test, allow(dead_code))]
@@ -321,6 +513,18 @@ pub fn path() -> Option<PathBuf> {
 thread_local! {
     pub(crate) static TEST_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
+
+/// 使用临时配置文件的测试共享全局 `LAST`（文件被删后重新生成用），必须串行，避免互相覆盖
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_last() {
+    *last() = None;
+}
 /// 测试结束时让 [`keep_file`] 的线程退出
 #[cfg(test)]
 static STOP_KEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -484,20 +688,77 @@ static LINK: LazyLock<watch::Sender<Arc<LinkConfig>>> = LazyLock::new(|| {
 
 fn new_link(server: &str, fp: &str) -> Arc<LinkConfig> {
     let (name, os) = crate::sysinfo::host_identity();
-    Arc::new(
-        LinkConfig::new(server, fp, name.clone(), os.clone())
-            .map(|l| l.with_store(Arc::new(FileTrust::default())))
-            .unwrap_or_else(|e| {
-                // 指纹写错了：不能因此就不校验证书。用一个不可能对得上的指纹，连接时报"证书指纹不匹配"
-                error!("config.toml: invalid server_fp ({e:#}), refusing to connect");
-                LinkConfig {
-                    server: server.to_string(),
-                    trust: Trust::Pinned([0; 32]),
-                    name,
-                    os,
-                }
-            }),
-    )
+    let device = device_settings();
+    // v11 的中继地址和指纹由控制面下发（[device]）；还没拿到时先用配置里的地址，
+    // 但被控端会等 v11_ready() 后才连接，控制台则如实报连不上
+    let (server, fp) = match &device {
+        Some(d) if !d.relay_endpoint.is_empty() => (d.relay_endpoint.as_str(), d.relay_fingerprint.as_str()),
+        _ => (server, fp),
+    };
+    let mut link = LinkConfig::new(server, fp, name.clone(), os.clone())
+        .map(|l| l.with_store(Arc::new(FileTrust::default())))
+        .unwrap_or_else(|e| {
+            // 指纹写错了：不能因此就不校验证书。用一个不可能对得上的指纹，连接时报"证书指纹不匹配"
+            error!("config.toml: invalid server_fp ({e:#}), refusing to connect");
+            LinkConfig {
+                server: server.to_string(),
+                trust: Trust::Pinned([0; 32]),
+                name,
+                os,
+                tenant_id: [0; 16],
+                device_id: [0; 16],
+                user_token: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                grant_public_key: None,
+                device_ca_pem: None,
+                audit_key: None,
+            }
+        });
+    if let Some(d) = device.as_ref() {
+        apply_device_identity(&mut link, d);
+    }
+    Arc::new(link)
+}
+
+/// 把 `[device]` 的 v11 身份材料填进 [`LinkConfig`]：租户/设备 ID、mTLS 证书、Grant 验签公钥、
+/// 设备 CA 和端点审计种子。缺失的材料留空，由连接层报出明确错误。
+fn apply_device_identity(link: &mut LinkConfig, d: &DeviceSettings) {
+    if let Some(tenant) = parse_uuid16(&d.tenant_id) {
+        link.tenant_id = tenant;
+    }
+    if let Some(device) = parse_uuid16(&d.device_id) {
+        link.device_id = device;
+    }
+    link.grant_public_key = parse_grant_key(&d.grant_public_key);
+    if let Some(cert_path) = device_file(&d.cert_path)
+        && let Ok(cert) = std::fs::read_to_string(&cert_path)
+        && cert.contains("BEGIN CERTIFICATE")
+    {
+        link.client_cert_pem = Some(cert);
+        if let Some(sealed) = d.key_sealed.as_deref()
+            && let Ok(key) = secret::open_bytes(sealed, secret::Kind::DeviceKey)
+            && let Ok(key) = String::from_utf8(key)
+        {
+            link.client_key_pem = Some(key);
+        } else {
+            warn!("[device] key_pem is missing or unreadable; mTLS will fail");
+        }
+    } else {
+        warn!("[device] device certificate is missing; mTLS will fail");
+    }
+    if let Some(ca_path) = device_file(&d.device_ca_path)
+        && let Ok(ca) = std::fs::read_to_string(&ca_path)
+        && ca.contains("BEGIN CERTIFICATE")
+    {
+        link.device_ca_pem = Some(ca);
+    }
+    if let Some(sealed) = d.audit_key_sealed.as_deref()
+        && let Ok(seed) = secret::open_bytes(sealed, secret::Kind::DeviceAudit)
+        && let Ok(seed) = <[u8; 32]>::try_from(seed.as_slice())
+    {
+        link.audit_key = Some(seed);
+    }
 }
 
 /// 连接中转服务器用的配置：服务器地址与指纹，加上本机名称（被控端和控制端共用）。
@@ -565,6 +826,25 @@ pub fn save_mcp(enabled: bool, sealed_token: Option<&str>) -> Result<()> {
 
 pub fn link() -> Arc<LinkConfig> {
     LINK.borrow().clone()
+}
+
+/// 控制台/本地 MCP 用的链路配置：在 [`link`] 的基础上带上当前登录用户的 UserToken。
+/// 被控端仍使用不带令牌的 [`link`]。
+pub fn link_for_controller() -> Arc<LinkConfig> {
+    let base = link();
+    let mut cfg = (*base).clone();
+    cfg.user_token = crate::device::auth_token();
+    Arc::new(cfg)
+}
+
+/// `[device]` 或设备令牌变化后重建链路：被控端/控制台通过 [`watch_link`] 收到通知并重连。
+/// 只有调用方确认配置确实变了才调用，避免无谓地打断连接。
+pub fn reload_link() {
+    LINK.send_if_modified(|current| {
+        let choice = ServerChoice::of(current);
+        *current = new_link(&choice.server, &choice.fingerprint);
+        true
+    });
 }
 
 /// 服务器设置换了的时候收到通知：被控端、控制台据此断开，用新的设置重新连接
@@ -648,25 +928,20 @@ pub struct ServerConfig {
     pub default_fingerprint: String,
 }
 
-/// 现在的服务器设置（要读配置文件里记住的证书：不在主线程、异步任务里调用）
+/// 现在的服务器设置：v11 中继地址/指纹由控制面下发，前端统一用固定分组键 "v11"，不再允许手动改服务器
 pub fn server_config() -> ServerConfig {
-    let link = link();
-    let now = ServerChoice::of(&link);
-    let remembered = match &link.trust {
-        Trust::FirstUse(store) => store.load(&link.server).map(|fp| format_fingerprint(&fp)),
-        Trust::Pinned(_) => None,
-    };
     ServerConfig {
-        relays: relays::current(),
-        server: now.server,
-        fingerprint: now.fingerprint,
-        remembered,
-        default_server: DEFAULT_SERVER.trim().to_string(),
-        default_fingerprint: default_fingerprint(),
+        relays: Vec::new(),
+        server: "v11".into(),
+        fingerprint: String::new(),
+        remembered: None,
+        default_server: "v11".into(),
+        default_fingerprint: String::new(),
     }
 }
 
 /// 编译进程序的指纹，整理成 64 位小写十六进制（没有就是空字符串）
+#[allow(dead_code)]
 fn default_fingerprint() -> String {
     parse_fingerprint(DEFAULT_SERVER_FP)
         .ok()
@@ -754,6 +1029,7 @@ fn server_fp_note() -> String {
 }
 
 /// 现在是否固定了服务器证书指纹（否则第一次连接时记下，控制台据此说明）
+#[allow(dead_code)]
 pub fn pinned() -> bool {
     link().pinned()
 }
@@ -1113,7 +1389,11 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
             doc[key] = item.clone();
         }
     }
-    for key in ["paired", "relay", "device"] {
+    // v11 的 [device] 身份表（或旧版 [[device]] 我的设备数组）原样搬过去
+    if let Some(item) = old.get("device").filter(|i| i.is_table() || i.is_array_of_tables()) {
+        doc["device"] = item.clone();
+    }
+    for key in ["paired", "relay"] {
         if let Some(item) = old.get(key).filter(|i| i.is_array_of_tables()) {
             doc[key] = item.clone();
         }
@@ -2056,6 +2336,12 @@ pub(crate) mod secret {
         ControllerKey,
         /// 本地 MCP 的访问令牌（Windows：用户的 DPAPI）
         McpToken,
+        /// v11 设备 mTLS 私钥（仅桌面端；Windows：当前账户的 DPAPI，为所有用户安装时本机范围）
+        DeviceKey,
+        /// v11 端点签名审计的 Ed25519 种子（仅桌面端；Windows：当前账户的 DPAPI，为所有用户安装时本机范围）
+        DeviceAudit,
+        /// v11 控制面设备绑定的用户令牌（仅桌面端；Windows：用户的 DPAPI）
+        DeviceToken,
     }
 
     #[cfg(windows)]
@@ -2065,6 +2351,9 @@ pub(crate) mod secret {
             Kind::Pairing => b"airhand pairing code v1",
             Kind::ControllerKey => b"airhand console identity v1",
             Kind::McpToken => b"airhand local mcp token v1",
+            Kind::DeviceKey => b"airhand device mtls key v1",
+            Kind::DeviceAudit => b"airhand device audit seed v1",
+            Kind::DeviceToken => b"airhand device user token v1",
         }
     }
 
@@ -2072,7 +2361,9 @@ pub(crate) mod secret {
     pub fn seal_bytes(data: &[u8], kind: Kind) -> Result<String> {
         #[cfg(windows)]
         {
-            Ok(STANDARD.encode(dpapi(data, entropy(kind), true)?))
+            let local_machine = super::device_secret_machine_scope()
+                && matches!(kind, Kind::DeviceKey | Kind::DeviceAudit);
+            Ok(STANDARD.encode(dpapi(data, entropy(kind), true, local_machine)?))
         }
         #[cfg(not(windows))]
         {
@@ -2084,7 +2375,7 @@ pub(crate) mod secret {
     pub fn open_bytes(text: &str, kind: Kind) -> Result<Vec<u8>> {
         let raw = STANDARD.decode(text.trim())?;
         #[cfg(windows)]
-        let raw = dpapi(&raw, entropy(kind), false)?;
+        let raw = dpapi(&raw, entropy(kind), false, false)?;
         #[cfg(not(windows))]
         let _ = kind;
         Ok(raw)
@@ -2093,7 +2384,7 @@ pub(crate) mod secret {
     pub fn seal(secret: &[u8; 16]) -> Result<String> {
         #[cfg(windows)]
         {
-            Ok(STANDARD.encode(dpapi(secret, ENTROPY, true)?))
+            Ok(STANDARD.encode(dpapi(secret, ENTROPY, true, false)?))
         }
         #[cfg(not(windows))]
         {
@@ -2104,7 +2395,7 @@ pub(crate) mod secret {
     pub fn open(text: &str) -> Result<[u8; 16]> {
         let raw = STANDARD.decode(text.trim())?;
         #[cfg(windows)]
-        let raw = dpapi(&raw, ENTROPY, false)?;
+        let raw = dpapi(&raw, ENTROPY, false, false)?;
         match <[u8; 16]>::try_from(raw.as_slice()) {
             Ok(s) => Ok(s),
             Err(_) => bail!("the secret has the wrong length"),
@@ -2115,7 +2406,7 @@ pub(crate) mod secret {
     pub fn seal_device_code(code: &str) -> Result<String> {
         #[cfg(windows)]
         {
-            Ok(STANDARD.encode(dpapi(code.as_bytes(), DEVICE_ENTROPY, true)?))
+            Ok(STANDARD.encode(dpapi(code.as_bytes(), DEVICE_ENTROPY, true, false)?))
         }
         #[cfg(not(windows))]
         {
@@ -2127,7 +2418,7 @@ pub(crate) mod secret {
     pub fn open_device_code(text: &str) -> Result<String> {
         #[cfg(windows)]
         {
-            let raw = dpapi(&STANDARD.decode(text.trim())?, DEVICE_ENTROPY, false)?;
+            let raw = dpapi(&STANDARD.decode(text.trim())?, DEVICE_ENTROPY, false, false)?;
             Ok(String::from_utf8(raw)?)
         }
         #[cfg(not(windows))]
@@ -2137,11 +2428,12 @@ pub(crate) mod secret {
     }
 
     #[cfg(windows)]
-    fn dpapi(data: &[u8], entropy: &[u8], protect: bool) -> Result<Vec<u8>> {
+    fn dpapi(data: &[u8], entropy: &[u8], protect: bool, local_machine: bool) -> Result<Vec<u8>> {
         use anyhow::Context;
         use windows::Win32::Foundation::{HLOCAL, LocalFree};
         use windows::Win32::Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+            CryptProtectData, CryptUnprotectData,
         };
 
         let input = CRYPT_INTEGER_BLOB {
@@ -2153,6 +2445,10 @@ pub(crate) mod secret {
             pbData: entropy.as_ptr() as *mut u8,
         };
         let mut out = CRYPT_INTEGER_BLOB::default();
+        let mut flags = CRYPTPROTECT_UI_FORBIDDEN;
+        if local_machine {
+            flags |= CRYPTPROTECT_LOCAL_MACHINE;
+        }
         unsafe {
             if protect {
                 CryptProtectData(
@@ -2161,7 +2457,7 @@ pub(crate) mod secret {
                     Some(&entropy),
                     None,
                     None,
-                    CRYPTPROTECT_UI_FORBIDDEN,
+                    flags,
                     &mut out,
                 )
                 .context("CryptProtectData")?;
@@ -2190,6 +2486,8 @@ mod tests {
 
     #[test]
     fn mcp_config_roundtrip_preserves_comments_and_seals_token() {
+        let _serial = test_lock();
+        *super::last() = None;
         let dir = std::env::temp_dir().join(format!("airhand-mcp-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
@@ -2212,6 +2510,73 @@ mod tests {
         let cfg = mcp_settings();
         assert!(!cfg.enabled);
         assert!(cfg.token.is_some());
+        TEST_PATH.with(|p| *p.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_settings_roundtrip_replaces_legacy_devices_and_builds_v11_link() {
+        let _serial = test_lock();
+        *super::last() = None;
+        let dir = std::env::temp_dir().join(format!("airhand-device-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // 旧版 [[device]] 我的设备数组会被新的 [device] 身份表替换
+        std::fs::write(&path, "[[device]]\ncode = \"123456\"\n").unwrap();
+        TEST_PATH.with(|p| *p.borrow_mut() = Some(path.clone()));
+        let tenant = "01a2bc7b-510b-71d0-ad28-657c1e478ae5";
+        let device = "01a2bc92-d08a-7e05-8b3c-3e5fd8480c5f";
+        let seed = [9u8; 32];
+        let settings = DeviceSettings {
+            control_url: "https://control.example:38443/".into(),
+            tenant_id: tenant.into(),
+            device_id: device.into(),
+            relay_endpoint: "relay.example:34434".into(),
+            relay_fingerprint: "ab".repeat(32),
+            grant_public_key: "dcb76540df919e65d07291c59bb2a018b481ccf98c9ec1d16d9cff8219df4b75".into(),
+            control_plane_name: "Test Control".into(),
+            name: "DESKTOP".into(),
+            cert_path: "device-cert.pem".into(),
+            device_ca_path: "device-ca.pem".into(),
+            control_ca_path: "control-ca.pem".into(),
+            key_sealed: Some(seal_device_secret(b"-----BEGIN PRIVATE KEY-----\nk\n", secret::Kind::DeviceKey).unwrap()),
+            audit_key_sealed: Some(seal_device_secret(&seed, secret::Kind::DeviceAudit).unwrap()),
+            access_token_sealed: Some(seal_device_secret(b"jwt-token", secret::Kind::DeviceToken).unwrap()),
+            token_expires_at_ms: Some(1_800_000_000_000),
+            user_email: Some("u@example.com".into()),
+            user_display_name: Some("User".into()),
+        };
+        save_device_settings(&settings).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[device]") && !text.contains("[[device]]"), "{text}");
+        let read = device_settings().unwrap();
+        assert_eq!(read.control_url, "https://control.example:38443");
+        assert_eq!(read.device_id, device);
+        assert_eq!(read.tenant_id, tenant);
+        assert_eq!(read.relay_endpoint, "relay.example:34434");
+        assert!(read.enrolled() && read.ready());
+        assert_eq!(read.key_sealed, settings.key_sealed);
+        assert_eq!(read.audit_key_sealed, settings.audit_key_sealed);
+
+        std::fs::write(dir.join("device-cert.pem"), "-----BEGIN CERTIFICATE-----\ncert\n").unwrap();
+        std::fs::write(dir.join("device-ca.pem"), "-----BEGIN CERTIFICATE-----\nca\n").unwrap();
+        let link = new_link("old.example:4433", "");
+        assert_eq!(link.server, "relay.example:34434");
+        assert!(link.pinned());
+        assert_eq!(parse_uuid16(&settings.tenant_id), Some(link.tenant_id));
+        assert_eq!(parse_uuid16(&settings.device_id), Some(link.device_id));
+        assert_eq!(link.client_cert_pem.as_deref(), Some("-----BEGIN CERTIFICATE-----\ncert\n"));
+        assert_eq!(link.client_key_pem.as_deref(), Some("-----BEGIN PRIVATE KEY-----\nk\n"));
+        assert_eq!(link.device_ca_pem.as_deref(), Some("-----BEGIN CERTIFICATE-----\nca\n"));
+        assert_eq!(link.grant_public_key, Some(parse_grant_key(&settings.grant_public_key).unwrap()));
+        assert_eq!(link.audit_key, Some(seed));
+
+        // 文件被删掉重新生成时 [device] 原样保留
+        let regenerated = regenerate(Some(&text)).unwrap().to_string();
+        assert!(regenerated.contains("[device]"), "{regenerated}");
+        std::fs::write(&path, &regenerated).unwrap();
+        assert_eq!(device_settings().unwrap().device_id, device);
+
         TEST_PATH.with(|p| *p.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2914,6 +3279,8 @@ mod tests {
     #[test]
     fn file_lifecycle() {
         use std::time::Instant;
+        let _serial = test_lock();
+        *super::last() = None;
         let root = std::env::temp_dir().join(format!(
             "airhand-config-test-{:016x}",
             rand::random::<u64>()

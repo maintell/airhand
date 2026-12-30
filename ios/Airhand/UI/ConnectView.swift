@@ -104,16 +104,13 @@ struct ConnectView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     header
-                    if app.settings.server.trimmingCharacters(in: .whitespaces).isEmpty {
-                        setupCard
-                    }
                     if let s = app.session, s.phase == .live, !app.showingSession {
                         liveCard(s)
                     }
                     ForEach(app.terminals, id: \.deviceId) { t in
                         if Self.showsCard(t), !app.showingTerminal { terminalCard(t) }
                     }
-                    codeCard
+                    accountCard
                     devices
                 }
                 .padding(.horizontal, 20)
@@ -181,19 +178,73 @@ struct ConnectView: View {
         .padding(.top, 12)
     }
 
-    private var setupCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                Label(L.t("setup_server_title"), systemImage: "server.rack").font(.headline).foregroundStyle(Theme.text)
-                Text(L.t("setup_server_body")).font(.subheadline).foregroundStyle(Theme.sub)
-                Button(L.t("go_settings")) { app.tab = .settings }.buttonStyle(SecondaryButtonStyle(tint: Theme.c3))
-            }
+    private var serverErrorText: String? {
+        let acc = app.account.value
+        guard acc.ready && acc.loggedIn else { return nil }
+        if let e = app.controller.startError, !e.isEmpty { return e }
+        if case .disconnected(let p) = app.controller.server,
+           !["notEnrolled", "loginRequired", "notReady"].contains(p.kind) {
+            return Messages.problem(p)
         }
+        return nil
     }
 
-    private func cardName(_ name: String, server: String) -> String {
-        app.settings.relays.isEmpty ? name : "\(name) · \(app.settings.relay(server)?.label ?? server)"
+    /// v11 控制面账号状态、等待审批/主机同意、刷新目标设备
+    private var accountCard: some View {
+        let acc = app.account.value
+        return Card {
+            VStack(alignment: .leading, spacing: 10) {
+                if !acc.enrolled {
+                    Text(L.t("account_setup_required")).font(.subheadline).foregroundStyle(Theme.sub)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(L.t("open_settings")) { app.tab = .settings }.buttonStyle(SecondaryButtonStyle(tint: Theme.c3))
+                } else if !acc.loggedIn {
+                    Text(L.t(acc.sessionExpired ? "account_session_expired" : "account_login_required"))
+                        .font(.subheadline).foregroundStyle(acc.sessionExpired ? Theme.warn : Theme.sub)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(L.t("open_settings")) { app.tab = .settings }.buttonStyle(SecondaryButtonStyle(tint: Theme.c3))
+                } else {
+                    Text(acc.controlPlaneName.isEmpty ? acc.controlUrl : acc.controlPlaneName)
+                        .font(.subheadline.weight(.medium)).foregroundStyle(Theme.text).lineLimit(1)
+                    if let email = acc.userEmail, !email.isEmpty {
+                        let who = (acc.userDisplayName?.isEmpty == false ? acc.userDisplayName! : email)
+                        Text(L.t("account_logged_in", who)).font(.caption).foregroundStyle(Theme.sub).lineLimit(1)
+                    }
+                    if let p = app.controller.pending {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(L.t(p.kind == .approval ? "account_waiting_approval" : "account_waiting_host"))
+                                .font(.caption).foregroundStyle(Theme.sub)
+                        }
+                    }
+                    HStack {
+                        Spacer()
+                        Button {
+                            app.accountCall(["cmd": "targets", "refresh": true]) { reply in
+                                if let err = reply.obj("err") { app.show(Messages.problem(Problem.parse(err))) }
+                            }
+                        } label: {
+                            Label(L.t("account_refresh"), systemImage: "arrow.clockwise").font(.caption.weight(.semibold))
+                        }
+                        .disabled(app.account.busy)
+                    }
+                }
+                if let e = serverErrorText {
+                    Label(e, systemImage: "exclamationmark.circle.fill")
+                        .font(.footnote).foregroundStyle(Theme.bad).fixedSize(horizontal: false, vertical: true)
+                }
+                if let e = app.connectError {
+                    Label(e, systemImage: "exclamationmark.circle.fill")
+                        .font(.footnote).foregroundStyle(Theme.bad).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .animation(.easeInOut(duration: 0.2), value: app.connectError)
+        .animation(.easeInOut(duration: 0.2), value: app.controller.pending)
     }
+
+    private func cardName(_ name: String, server: String) -> String { name }
 
     private func liveCard(_ s: RemoteSession) -> some View {
         Button { app.showingSession = true } label: {
@@ -654,7 +705,7 @@ private struct DeviceRow: View {
         Section {
             Button(action: rename) { Label(L.t("rename"), systemImage: "pencil") }
             Button {
-                UIPasteboard.general.string = Code.format(device.code)
+                UIPasteboard.general.string = device.code
                 app.show(L.t("copied"))
             } label: { Label(L.t("copy_code"), systemImage: "doc.on.doc") }
             Button(role: .destructive, action: remove) { Label(L.t("delete"), systemImage: "trash") }
@@ -682,7 +733,7 @@ private struct DeviceRow: View {
                             Text(L.t("device_waiting")).font(.caption).foregroundStyle(Theme.warn)
                         } else {
                             HStack(spacing: 0) {
-                                Text("\(Code.format(device.code)) · \(L.t(device.defaultMode.rawValue))").layoutPriority(1)
+                                Text("\(device.displayCode) · \(L.t(device.defaultMode.rawValue))").layoutPriority(1)
                                 if device.lastConnected > 0 {
                                     Text(" · \(relativeTime(device.lastConnected))").lineLimit(1)
                                 }

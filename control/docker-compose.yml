@@ -1,0 +1,35 @@
+# Airhand 控制面（方案 A）示例 compose：管理/设备 API（38443）+ 内部中继 API（38444，mTLS）
+# 首次初始化（在容器内执行一次）：
+#   docker compose run --rm airhand-control bootstrap --tenant-slug default --tenant-name Default \
+#     --admin-email admin@example.com --admin-password '<strong-password>'
+# 为中继节点签发内部 mTLS 证书：
+#   docker compose run --rm airhand-control relay-cert <relay-id> /data/relay-cert.pem /data/relay-key.pem
+name: airhand-control
+
+services:
+  airhand-control:
+    build:
+      context: ..
+      dockerfile: control/Dockerfile
+    image: airhand-control:local
+    container_name: airhand-control
+    restart: unless-stopped
+    ports:
+      - "38443:38443/tcp"                  # 公开 HTTPS：/api/v1、管理后台 /admin/
+      - "127.0.0.1:38444:38444/tcp"        # 内部 mTLS：仅本机/内网中继访问
+    volumes:
+      - ./data:/data
+    environment:
+      AIRHAND_CONTROL_LISTEN: "0.0.0.0:38443"
+      AIRHAND_CONTROL_INTERNAL_LISTEN: "0.0.0.0:38444"
+      AIRHAND_CONTROL_DB: "/data/control.db"
+      AIRHAND_CONTROL_DATA: "/data"
+      AIRHAND_CONTROL_CERT_NAMES: "localhost,airhand-control"
+      AIRHAND_CONTROL_ADMIN_DIR: "/usr/share/airhand/admin"
+      AIRHAND_CONTROL_NAME: "Airhand Control"
+      RUST_LOG: "info"
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

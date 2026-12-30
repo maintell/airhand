@@ -74,6 +74,7 @@ import app.airhand.android.AirhandApp
 import app.airhand.android.R
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
+import app.airhand.android.core.displayCode
 import app.airhand.android.core.Native
 import app.airhand.android.core.UpdateChannel
 import app.airhand.android.core.UpdateState
@@ -179,7 +180,8 @@ private fun TvHome(onSettings: () -> Unit) {
             app.startSession(target, RemoteSession.Mode.TV, pairing = c)
             return
         }
-        val parsed = Code.parse(c) ?: run {
+        val uuid = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+        val parsed = Code.parse(c) ?: c.trim().takeIf { uuid.matches(it) } ?: run {
             error = ctx.getString(R.string.problem_invalid_code)
             return
         }
@@ -358,7 +360,7 @@ private fun TvHome(onSettings: () -> Unit) {
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(stringResource(R.string.device_delete_title)) },
-            text = { Text(stringResource(R.string.device_delete_text, d.title().ifBlank { Code.format(d.code) })) },
+            text = { Text(stringResource(R.string.device_delete_text, d.title().ifBlank { displayCode(d.code) })) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -430,9 +432,9 @@ private fun TvDeviceCard(
         OsAvatar(d.hostOs, 52.dp, online = if (waiting || connecting) null else online)
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
-            Text(d.title().ifBlank { Code.format(d.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(d.title().ifBlank { displayCode(d.code) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                listOf(Code.format(d.code), d.hostOs, Messages.ago(ctx, d.lastUsed)).filter { it.isNotBlank() }.joinToString(" · "),
+                listOf(displayCode(d.code), d.hostOs, Messages.ago(ctx, d.lastUsed)).filter { it.isNotBlank() }.joinToString(" · "),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,

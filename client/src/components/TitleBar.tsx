@@ -295,16 +295,21 @@ function ControlledIndicator() {
 function ServerIndicator() {
   const t = useT();
   const relay = useStore(visibleRelay);
+  const v11 = useStore((s) => s.app?.protocolVersion === 11);
   const status = serverStatus(relay);
   const multi = useStore((s) => s.servers.length > 1);
-  const label = `${t("server.title")} · ${t(`server.${relay.status.state}`)} · ${relay.server}`;
+  // 只有桌面端有设备/账号设置页；网页版仍用服务器设置（连接偏好）
+  const deviceUi = v11 && !!api.device;
+  const label = deviceUi
+    ? `${t("device.account")} · ${t(`server.${relay.status.state}`)}`
+    : `${t("server.title")} · ${t(`server.${relay.status.state}`)} · ${relay.server}`;
   return (
     <button
       className={`pill-btn server ${status} ${relay.status.state === "connecting" ? "trying" : ""}`}
       title={label}
       aria-label={label}
       onMouseDown={keepFocus}
-      onClick={() => store.openSettings("server")}
+      onClick={() => store.openSettings(deviceUi ? "device" : "server")}
     >
       <span className="dot" />
       {multi && <span className="relay-name ellipsis">{relay.name || relay.server}</span>}

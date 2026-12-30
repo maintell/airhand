@@ -12,7 +12,7 @@ use crate::paths::Paths;
 use airhand_proto::SessionLane;
 use airhand_proto::datagram;
 use airhand_proto::framing::{self, Decoded};
-use airhand_proto::handshake::SEAL_OVERHEAD;
+use airhand_proto::intro::SEAL_OVERHEAD;
 use airhand_proto::minicbor::Decode;
 use airhand_proto::session::{ControllerMsg, HostMsg};
 use anyhow::{Context, Result};
@@ -83,13 +83,24 @@ pub(crate) fn open_datagram<T: for<'b> Decode<'b, ()>>(opener: &mut Opener, d: &
         return None;
     }
     let body = d.get(datagram::HEADER..)?;
+    if body.len() < airhand_proto::intro::COUNTER_LEN {
+        return None;
+    }
+    let counter = crate::secure::counter_of(body)?;
+    if !opener.is_fresh(counter) {
+        return None;
+    }
+    // 先解码，成功后才推进重放窗口：载荷不合法的数据报不能占用计数。
+    let payload = &body[..body.len() - airhand_proto::intro::COUNTER_LEN];
+    let msg = match framing::decode(payload) {
+        Ok(Decoded::Msg(m)) => m,
+        _ => return None,
+    };
     let mut buf = [0; datagram::MAX - datagram::HEADER];
     let sealed = buf.get_mut(..body.len())?;
     sealed.copy_from_slice(body);
-    match framing::decode(opener.open_in_place(sealed).ok()?) {
-        Ok(Decoded::Msg(m)) => Some(m),
-        _ => None,
-    }
+    opener.open_in_place(sealed).ok()?;
+    Some(msg)
 }
 
 /// 一条消息通道（控制、大块）上的消息：解码、检查通道；对方版本新增的消息跳过。通道结束时为 `None`。

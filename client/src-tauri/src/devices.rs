@@ -30,7 +30,11 @@
 //!
 //! 手动添加时 `code` 写 6 位数字在所有平台上都可以。
 
-use airhand_proto::handshake::ExtensionPosition;
+// v11：桌面端"我的设备"来自控制面 targets，不再读写 config.toml 的 [[device]]；
+// 保留这些旧版读写/整理函数供旧配置迁移和单元测试使用。
+#![allow(dead_code)]
+
+use airhand_proto::intro::ExtensionPosition;
 use airhand_proto::session::{
     Codec, QualitySettings, VirtualDisplaySettings, VirtualMonitor, valid_virtual_layout,
 };

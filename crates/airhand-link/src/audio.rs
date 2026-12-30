@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 
 use airhand_proto::framing;
-use airhand_proto::handshake::SEAL_OVERHEAD;
+use airhand_proto::intro::SEAL_OVERHEAD;
 use airhand_proto::media::{self, AudioHeader};
 use bytes::Bytes;
 

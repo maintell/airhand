@@ -239,7 +239,7 @@ fn commands() -> Vec<(Value, Command)> {
             json!({ "cmd": "positionExtension", "sid": 3, "position": "above" }),
             Command::PositionExtension {
                 sid: 3,
-                position: airhand_proto::handshake::ExtensionPosition::Above,
+                position: airhand_proto::intro::ExtensionPosition::Above,
             },
         ),
         (
@@ -349,6 +349,7 @@ fn connect_options() -> (Value, ConnectOptions) {
             resume: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
             host_key: Some("ab".repeat(32)),
             pairing: Some("482913".into()),
+            scopes: Vec::new(),
             settings: settings(),
             audio: true,
             view: Vec::new(),
@@ -608,7 +609,7 @@ fn json_shapes_roundtrip() {
     .unwrap();
     assert_eq!(
         placed.extension_position,
-        Some(airhand_proto::handshake::ExtensionPosition::Left)
+        Some(airhand_proto::intro::ExtensionPosition::Left)
     );
     assert!(
         serde_json::from_value::<ConnectOptions>(json!({"extensionPosition": "diagonal"})).is_err()

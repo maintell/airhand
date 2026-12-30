@@ -348,7 +348,7 @@ mod tests {
         }));
         // 比直连上一条流的接收窗口（16 MiB）大
         let frame = video(1, true, None, 20 << 20);
-        let sealed_len = frame.len() + airhand_proto::handshake::SEAL_OVERHEAD;
+        let sealed_len = frame.len() + airhand_proto::intro::SEAL_OVERHEAD;
         tx.send(frame).await.unwrap();
         async fn header(recv: &mut quinn::RecvStream) -> Option<SessionHeader> {
             let mut b = [0u8; SessionHeader::LEN];

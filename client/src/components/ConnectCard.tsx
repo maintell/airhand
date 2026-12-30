@@ -13,7 +13,7 @@ import { useT, type MsgKey } from "../lib/i18n";
 import { problemText } from "../lib/messages";
 import { CODEC_LABEL, PRESETS, presetDesc, presetName, presetSettings } from "../lib/presets";
 import { selectedRelay, store, useStore } from "../lib/store";
-import { IconAppWindow, IconArrowRight, IconChevron, IconClipboard, IconClose, IconExtension, IconEye, IconInfo, IconMonitor, IconServer, IconTerminal, IconWarn } from "./Icons";
+import { IconAppWindow, IconArrowRight, IconChevron, IconClipboard, IconClose, IconExtension, IconEye, IconInfo, IconMonitor, IconRefresh, IconServer, IconTerminal, IconWarn } from "./Icons";
 import { GlassSelect, LiquidChoices } from "./LiquidGlass";
 import { ExtensionPositionPicker } from "./ExtensionPositionPicker";
 import crystal from "./crystal.svg";
@@ -126,6 +126,106 @@ function ResolutionFields() {
 }
 
 export function ConnectCard() {
+  const v11 = useStore((s) => s.app?.protocolVersion === 11);
+  return v11 ? <ConnectCardV11 /> : <ConnectCardV10 />;
+}
+
+/** v11 桌面版：没有控制码输入；设备列表在右侧，这里显示账号/设备状态 */
+function ConnectCardV11() {
+  const t = useT();
+  const device = useStore((s) => s.device);
+  const relay = useStore(selectedRelay);
+  const [busy, setBusy] = useState(false);
+  const online = relay.status.state === "connected";
+  const refresh = () => {
+    if (busy || !api.device) return;
+    setBusy(true);
+    void api.device.refresh().then(
+      (s) => store.setDevice(s),
+      (e) => console.warn("can't refresh device configuration", e),
+    ).finally(() => setBusy(false));
+  };
+  const settings = () => store.openSettings("device");
+  let content;
+  if (!api.device) {
+    // 网页版 v11：设备列表来自控制面 targets（登录态由网页控制台自身维护）
+    content = (
+      <>
+        <div className="field">
+          <div className="field-label"><span>{t("devices.title")}</span></div>
+          <div className="row-value">{t("connect.chooseDevice")}</div>
+        </div>
+        {!online && (
+          <div className="alert warn" role="status">
+            <span className="spinner tiny" />
+            <span className="alert-text">{t("connect.waitServer")}</span>
+          </div>
+        )}
+      </>
+    );
+  } else if (!device || !device.enrolled) {
+    content = (
+      <div className="alert warn" role="status">
+        <IconWarn size={16} />
+        <span className="alert-text">{t("device.notEnrolled")}</span>
+        <button type="button" className="ghost-btn small" onClick={settings}>{t("device.openSettings")}</button>
+      </div>
+    );
+  } else if (device.pendingEnrollmentId) {
+    content = (
+      <div className="alert warn" role="status">
+        <span className="spinner tiny" />
+        <span className="alert-text">{t("device.waitingApproval")}</span>
+      </div>
+    );
+  } else if (!device.loggedIn) {
+    content = (
+      <div className="alert warn" role="status">
+        <IconWarn size={16} />
+        <span className="alert-text">{device.sessionExpired ? t("device.sessionExpired") : t("device.signInHint")}</span>
+        <button type="button" className="ghost-btn small" onClick={settings}>{t("device.openSettings")}</button>
+      </div>
+    );
+  } else {
+    content = (
+      <>
+        <div className="field">
+          <div className="field-label"><span>{t("device.account")}</span></div>
+          <div className="row-value">{device.userDisplayName || device.userEmail}</div>
+        </div>
+        <div className="field">
+          <div className="field-label"><span>{t("devices.title")}</span></div>
+          <div className="row-value">{t("device.signInHint")}</div>
+        </div>
+        {!online && (
+          <div className="alert warn" role="status">
+            <span className="spinner tiny" />
+            <span className="alert-text">{t("connect.waitServer")}</span>
+          </div>
+        )}
+        <div className="card-actions">
+          <button type="button" className="ghost-btn" disabled={busy} onClick={refresh}>
+            <IconRefresh size={16} />{t("device.refresh")}
+          </button>
+        </div>
+      </>
+    );
+  }
+  return (
+    <section className="card connect-card" aria-labelledby="connect-title">
+      <div className="connect-heading">
+        <h1 className="card-title" id="connect-title">{t("connect.title")}</h1>
+        <div className="crystal-mark" aria-hidden>
+          <img src={crystal} alt="" draggable={false} />
+          <img src={crystal} alt="" draggable={false} />
+        </div>
+      </div>
+      <div className="connect-form">{content}</div>
+    </section>
+  );
+}
+
+function ConnectCardV10() {
   const t = useT();
   const { code, preset, mode, pairing, busy, error, resolution } = useStore((s) => s.draft);
   const terminal = mode === "terminal";

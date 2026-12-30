@@ -12,8 +12,8 @@ pub fn tools() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "airhand_peer_list",
-            title: "List paired devices and connected peers",
-            description: "List saved devices (from Airhand's “My devices”) and the peer handles currently connected in this MCP server. Read-only.",
+            title: "List devices and connected peers",
+            description: "List devices available from the control plane (UUID, name, OS, online) and the peer handles currently connected in this MCP server. Read-only.",
             read_only: true,
             destructive: false,
             open_world: false,
@@ -23,18 +23,16 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "airhand_peer_connect",
             title: "Connect to a peer",
-            description: "Connect to a saved device (by name/alias/code) or a 6-digit control code. Returns a `peer` handle; pass it to every other tool. On first connection the host may require its pairing code: call again with `pairing` when you get `pairing_required`.",
+            description: "Connect to an available device by name or device UUID (v11, no control code or pairing). Returns a `peer` handle; pass it to every other tool. Tool calls are authorized by the control plane policies and the host validates every PermitToken.",
             read_only: false,
             destructive: false,
             open_world: true,
             schema: || {
                 schema_object(
                     json!({
-                        "device": s_prop("Saved device name, alias or 6-digit code"),
-                        "code": s_prop("6-digit control code (digits, spaces allowed)"),
-                        "pairing": s_prop("6-digit pairing code shown in Airhand on the host, when the host requires one")
+                        "device": s_prop("Device name or UUID from airhand_peer_list")
                     }),
-                    &[],
+                    &["device"],
                 )
             },
             handler: connect,
@@ -42,7 +40,7 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "airhand_peer_status",
             title: "Peer session status",
-            description: "Return connection and session state for a peer handle (host name, OS, terminal and desktop session state). Read-only.",
+            description: "Return connection and session state for a peer handle (device UUID, host name, OS, terminal and desktop session state). Read-only.",
             read_only: true,
             destructive: false,
             open_world: false,
@@ -68,7 +66,7 @@ fn list(peers: Arc<PeerManager>, _: Value, _: Cancel) -> BoxFuture<ToolResult<To
         let devices: Vec<Value> = peers
             .devices()
             .into_iter()
-            .map(|d| json!({"name": d.name, "alias": d.alias, "code": d.code, "os": d.os}))
+            .map(|d| json!({"device_id": d.device_id, "name": d.display_name, "os": d.os, "online": d.online}))
             .collect();
         let connected: Vec<Value> = peers.list().iter().map(|p| p.summary()).collect();
         Ok(ToolOutput::json(json!({ "devices": devices, "peers": connected })))
@@ -81,10 +79,9 @@ fn connect(peers: Arc<PeerManager>, args: Value, _: Cancel) -> BoxFuture<ToolRes
         let peer = peers.connect(&args).await?;
         let info = json!({
             "peer": peer.handle,
-            "code": peer.code,
+            "device_id": peer.device_id,
             "host_name": peer.info.host_name,
             "os": peer.info.host_os,
-            "host_key": peer.host_key,
             "safety": peer.info.safety
         });
         Ok(ToolOutput::json(info))
@@ -98,7 +95,7 @@ fn status(peers: Arc<PeerManager>, args: Value, _: Cancel) -> BoxFuture<ToolResu
         let desktop = { peer.desktop.lock().await.as_ref().map(|s| s.status_json()) };
         Ok(ToolOutput::json(json!({
             "peer": peer.handle,
-            "code": peer.code,
+            "device_id": peer.device_id,
             "host_name": peer.info.host_name,
             "os": peer.info.host_os,
             "terminal_alive": peer.terminal.alive(),

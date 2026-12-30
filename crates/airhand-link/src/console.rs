@@ -27,8 +27,8 @@
 //!   * `{"type": "reply", "id": 1, "ok": 结果}` 或 `{"type": "reply", "id": 1, "err": Problem}`
 //!   * `{"type": "server", "state": ServerState}`：与中转服务器的连接状态，连上时和有变化时发
 //!   * `{"type": "event", "ch": 3, "event": SessionEvent}`：会话事件
-//!   * `{"type": "hostOnline", "code": 123456}`：在等的被控端上线了（见 [`HostOnline`]）
-//!   * `{"type":"devicePresence","generation":1,"online":[123456],"offline":[]}`：`watchDevices` 的完整快照
+//!   * `{"type": "hostOnline", "deviceId": "018f..."}`：在等的被控端上线了（见 [`HostOnline`]）
+//!   * `{"type":"devicePresence","generation":1,"online":["018f..."],"offline":[]}`：`watchDevices` 的完整快照
 //! * 二进制：`ch u32 LE | 媒体包`（`airhand_proto::media`）。`ch` 是 [`FILE_CHANNEL`] 的是剪贴板里的文件的内容：
 //!   `FILE_CHANNEL | req u32 LE | 错误 u32 LE | 数据`（见下面的"剪贴板里的文件"）
 //!
@@ -71,8 +71,56 @@ use crate::{LinkConfig, Problem, ServerState};
 use airhand_proto::files::{FileEntry, FileError};
 use airhand_proto::media::VideoHeader;
 use airhand_proto::session::Codec;
-use airhand_proto::signal::{DevicePresence, WatchedDevice};
+use airhand_proto::signal::DevicePresence;
 use std::collections::HashMap;
+
+/// 控制台订阅的设备：v11 用目标设备 UUID（解析为 16 字节）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedConsoleDevice(pub [u8; 16]);
+
+impl<'de> Deserialize<'de> for WatchedConsoleDevice {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        parse_device_id(&s).map(WatchedConsoleDevice).map_err(serde::de::Error::custom)
+    }
+}
+
+/// 控制台看到的在线状态快照：UUID 字符串列表。
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsolePresence {
+    pub generation: u32,
+    pub online: Vec<String>,
+    pub offline: Vec<String>,
+}
+
+impl From<&DevicePresence> for ConsolePresence {
+    fn from(p: &DevicePresence) -> Self {
+        Self {
+            generation: p.generation,
+            online: p.online.iter().map(format_device_id).collect(),
+            offline: p.offline.iter().map(format_device_id).collect(),
+        }
+    }
+}
+
+/// 16 字节设备 ID → 小写带连字符 UUID。
+pub fn format_device_id(id: &[u8; 16]) -> String {
+    let h: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// UUID 字符串或 32 位十六进制 → 16 字节设备 ID。
+pub fn parse_device_id(s: &str) -> std::result::Result<[u8; 16], String> {
+    let clean: String = s.chars().filter(|c| *c != '-').collect();
+    if clean.len() != 32 {
+        return Err(format!("invalid device id: {s}"));
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).map_err(|_| format!("invalid device id: {s}"))?;
+    }
+    Ok(out)
+}
 
 /// 控制台发来的单条消息上限（剪贴板文本最多 1 MiB，JSON 转义后可能变大）
 pub const MAX_MESSAGE: usize = 4 << 20;
@@ -133,6 +181,8 @@ pub struct Setup {
     pub video: Option<Arc<dyn NativeVideo>>,
     /// 仍用 WebView 显示，但由本机解开特定格式。网页控制台不启用，避免原始像素上网。
     pub local_decode: Option<LocalDecode>,
+    /// 桌面版：登录/刷新后用户令牌更新；控制端断线重连时用新令牌，不断开现有会话。`None`：固定不变
+    pub user_token: Option<tokio::sync::watch::Receiver<Option<String>>>,
 }
 
 /// 每路一个解码器。只处理画面负载，保留原来的头和 Worker 的确认时机。
@@ -252,17 +302,18 @@ pub enum Call {
     AppInfo,
     WatchDevices {
         generation: u32,
-        devices: Vec<WatchedDevice>,
+        /// 订阅在线状态的目标设备 UUID（v11 一律 16 字节 device_id；不接受旧的 6 位控制码）
+        devices: Vec<WatchedConsoleDevice>,
     },
     VideoLayout {
         ch: u32,
         generation: u32,
         rect: Option<VideoRect>,
     },
-    /// 连接被控端：`code`、`ch`、`clipboard`（桌面版：开始时是否同步剪贴板），加上 [`ConnectOptions`] 的字段
-    /// （重连凭证、记下的对方公钥、配对码、开始时的画质和声音，和 Android 一样）
+    /// 连接被控端（v11）：`deviceId`（目标设备 UUID）、`ch`、`clipboard`（桌面版：开始时是否同步剪贴板），
+    /// 加上 [`ConnectOptions`] 的字段（请求 scope、画质和声音等）。旧字段 `code` 已移除。
     Connect {
-        code: String,
+        device_id: String,
         ch: u32,
         #[serde(default)]
         clipboard: bool,
@@ -326,7 +377,7 @@ struct Request {
 
 /// 服务 → 控制台的文本消息
 #[derive(Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Out<'a> {
     NativeVideo {
         ch: u32,
@@ -348,9 +399,19 @@ pub enum Out<'a> {
         event: &'a SessionEvent,
     },
     HostOnline {
-        code: u32,
+        device_id: String,
     },
-    DevicePresence(&'a DevicePresence),
+    /// 连接正在等待管理员审批（批准/拒绝后以 `reply` 呈现对应结果）
+    ConnectPending {
+        ch: u32,
+        approval_id: String,
+        expires_at_ms: u64,
+    },
+    /// 控制面已授权，正在等待被控端本机用户同意（同意/拒绝后以 `reply` 或事件呈现结果）
+    HostConsentPending {
+        ch: u32,
+    },
+    DevicePresence(&'a ConsolePresence),
     /// 被控端要控制台这边复制的文件：列出目录（答 `fileListed`）
     FileList {
         req: u32,
@@ -422,18 +483,30 @@ where
     };
     let host_online: HostOnline = {
         let out = out.clone();
-        Arc::new(move |code| {
-            let _ = out.json(&Out::HostOnline { code });
+        Arc::new(move |device_id| {
+            let _ = out.json(&Out::HostOnline {
+                device_id: format_device_id(&device_id),
+            });
         })
     };
+    let svc = Arc::new(ControllerService::start(
+        setup.link,
+        Handle::current(),
+        report,
+        host_online,
+        setup.identity,
+    ));
+    if let Some(mut tokens) = setup.user_token {
+        svc.set_user_token(tokens.borrow_and_update().clone());
+        let svc = svc.clone();
+        tokio::spawn(async move {
+            while tokens.changed().await.is_ok() {
+                svc.set_user_token(tokens.borrow_and_update().clone());
+            }
+        });
+    }
     let mut console = Console {
-        svc: Arc::new(ControllerService::start(
-            setup.link,
-            Handle::current(),
-            report,
-            host_online,
-            setup.identity,
-        )),
+        svc,
         local: Arc::new(LocalLink {
             out: out.clone(),
             next: std::sync::atomic::AtomicU32::new(1),
@@ -595,6 +668,18 @@ impl Drop for ConsoleUi {
 }
 
 impl SessionUi for ConsoleUi {
+    fn connect_pending(&self, approval_id: &[u8; 16], expires_at_ms: u64) {
+        let _ = self.out.json(&Out::ConnectPending {
+            ch: self.ch,
+            approval_id: format_device_id(approval_id),
+            expires_at_ms,
+        });
+    }
+
+    fn host_consent_pending(&self) {
+        let _ = self.out.json(&Out::HostConsentPending { ch: self.ch });
+    }
+
     fn native_video(&self, header: &VideoHeader, packet: Vec<u8>) -> Result<(), Vec<u8>> {
         match &self.video {
             Some(video) if header.stream == 0 => video.submit(self.ch, header, packet),
@@ -798,9 +883,10 @@ impl Console {
                 devices,
             } => {
                 let out = self.out.clone();
+                let ids: Vec<[u8; 16]> = devices.iter().map(|d| d.0).collect();
                 self.svc
-                    .watch_devices(generation, devices, move |snapshot| {
-                        let _ = out.json(&Out::DevicePresence(snapshot));
+                    .watch_devices(generation, ids, move |snapshot| {
+                        let _ = out.json(&Out::DevicePresence(&ConsolePresence::from(snapshot)));
                     })
                     .map(|()| Value::Null)
             }
@@ -828,7 +914,7 @@ impl Console {
                 Ok(Value::Null)
             }
             Call::Connect {
-                code,
+                device_id,
                 ch,
                 clipboard,
                 opts,
@@ -865,7 +951,7 @@ impl Console {
                         decoders: Mutex::default(),
                         _guard: guard,
                     });
-                    let r = svc.connect(&code, opts, ui, frontend).await;
+                    let r = svc.connect(&device_id, opts, ui, frontend).await;
                     out.reply(
                         req.id,
                         r.and_then(|info| serde_json::to_value(info).map_err(Problem::failed)),
@@ -1185,7 +1271,7 @@ mod tests {
             decoders: Mutex::default(),
             _guard: None,
         };
-        let mut packet = Vec::with_capacity(3 + airhand_proto::handshake::SEAL_OVERHEAD);
+        let mut packet = Vec::with_capacity(3 + airhand_proto::intro::SEAL_OVERHEAD);
         packet.extend_from_slice(&[1, 2, 3]);
         let ptr = packet.as_ptr();
         ui.packet(packet).unwrap();
@@ -1241,14 +1327,14 @@ mod tests {
     #[test]
     fn parse_requests() {
         let r: Request = serde_json::from_value(json!({
-            "id": 7, "cmd": "connect", "code": "123 456", "ch": 3, "audio": true, "clipboard": true,
+            "id": 7, "cmd": "connect", "deviceId": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", "ch": 3, "audio": true, "clipboard": true,
             "route": "preferDirect",
             "settings": { "fps": 60, "bitrateKbps": 8000, "maxShort": 1080, "adaptive": true, "codec": "av1" }
         }))
         .unwrap();
         assert_eq!(r.id, Some(7));
         let Call::Connect {
-            code,
+            device_id,
             ch,
             clipboard,
             opts,
@@ -1256,10 +1342,13 @@ mod tests {
         else {
             panic!("{:?}", r.call)
         };
-        assert_eq!((code.as_str(), ch, clipboard), ("123 456", 3, true));
+        assert_eq!(
+            (device_id.as_str(), ch, clipboard),
+            ("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", 3, true)
+        );
         assert_eq!(
             opts.route,
-            airhand_proto::handshake::RoutePolicy::PreferDirect
+            airhand_proto::intro::RoutePolicy::PreferDirect
         );
         assert_eq!(
             (opts.resume, opts.host_key, opts.pairing),
@@ -1285,7 +1374,7 @@ mod tests {
         let mut connect = fixture["connectOptions"].clone();
         connect["id"] = json!(8);
         connect["cmd"] = json!("connect");
-        connect["code"] = json!("123456");
+        connect["deviceId"] = json!("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
         connect["ch"] = json!(4);
         let r: Request = serde_json::from_value(connect).unwrap();
         let Call::Connect {
@@ -1300,6 +1389,34 @@ mod tests {
             serde_json::from_value::<ConnectOptions>(fixture["connectOptions"].clone()).unwrap()
         );
         assert!(opts.resume.is_some() && opts.host_key.is_some() && opts.pairing.is_some());
+
+        // 旧 v10 的 `code` 字段不再被接受
+        assert!(
+            serde_json::from_value::<Request>(json!({
+                "id": 9, "cmd": "connect", "code": "123456", "ch": 1
+            }))
+            .is_err()
+        );
+
+        // watchDevices：v11 用 UUID 字符串
+        let r: Request = serde_json::from_value(json!({
+            "cmd": "watchDevices", "generation": 9,
+            "devices": ["0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"]
+        }))
+        .unwrap();
+        match r.call {
+            Call::WatchDevices { generation, devices } => {
+                assert_eq!(generation, 9);
+                assert_eq!(devices, vec![WatchedConsoleDevice(parse_device_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").unwrap())]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            serde_json::from_value::<Request>(json!({
+                "cmd": "watchDevices", "generation": 1, "devices": [{"code": 123456}]
+            }))
+            .is_err()
+        );
 
         // 不带 id：不回复
         let r: Request = serde_json::from_value(json!({
@@ -1337,13 +1454,6 @@ mod tests {
         ));
         let r: Request = serde_json::from_str(r#"{"id":4,"cmd":"ping"}"#).unwrap();
         assert!(matches!(r.call, Call::Ping));
-        let r: Request = serde_json::from_value(json!({
-            "cmd": "watchDevices", "generation": 9, "devices": [{"code": 123456, "resume": vec![7; 16]}]
-        })).unwrap();
-        assert!(
-            matches!(r.call, Call::WatchDevices { generation: 9, devices }
-            if devices == [WatchedDevice { code: 123456, resume: [7; 16] }])
-        );
         assert!(serde_json::from_str::<Request>(r#"{"id":1,"cmd":"nope"}"#).is_err());
 
         // 和 Android 共用的命令样例
@@ -1389,17 +1499,31 @@ mod tests {
             }),
             json!({ "type": "event", "ch": 3, "event": { "type": "clipboard", "text": "x" } })
         );
+        let a = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let b = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c";
         assert_eq!(
-            v(&Out::HostOnline { code: 123_456 }),
-            json!({ "type": "hostOnline", "code": 123_456 })
+            v(&Out::HostOnline { device_id: a.to_string() }),
+            json!({ "type": "hostOnline", "deviceId": a })
         );
         assert_eq!(
-            v(&Out::DevicePresence(&DevicePresence {
+            v(&Out::DevicePresence(&ConsolePresence {
                 generation: 9,
-                online: vec![123_456],
-                offline: vec![654_321],
+                online: vec![a.to_string()],
+                offline: vec![b.to_string()],
             })),
-            json!({ "type": "devicePresence", "generation": 9, "online": [123456], "offline": [654321] })
+            json!({ "type": "devicePresence", "generation": 9, "online": [a], "offline": [b] })
+        );
+        assert_eq!(
+            v(&Out::ConnectPending {
+                ch: 2,
+                approval_id: a.to_string(),
+                expires_at_ms: 123
+            }),
+            json!({ "type": "connectPending", "ch": 2, "approvalId": a, "expiresAtMs": 123 })
+        );
+        assert_eq!(
+            v(&Out::HostConsentPending { ch: 2 }),
+            json!({ "type": "hostConsentPending", "ch": 2 })
         );
     }
 
@@ -1453,6 +1577,7 @@ mod tests {
             session: None,
             video: None,
             local_decode: None,
+            user_token: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
         let mut next = async || match from_service.recv().await.unwrap() {
@@ -1538,11 +1663,12 @@ mod tests {
             session: Some(guard),
             video: None,
             local_decode: None,
+            user_token: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
         to_service
             .send(WsMessage::Text(
-                r#"{"id":1,"cmd":"connect","code":"123456","ch":1}"#.into(),
+                r#"{"id":1,"cmd":"connect","deviceId":"0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","ch":1}"#.into(),
             ))
             .unwrap();
         let reply = loop {

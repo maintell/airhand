@@ -75,15 +75,15 @@
     <string name="my_devices">My devices</string>
     <string name="device_online">Device online</string>
     <string name="device_offline">Device offline</string>
-    <string name="my_devices_empty">Devices you connect to are saved here, so next time it\'s a single tap</string>
+    <string name="my_devices_empty">No devices are available for this account</string>
     <string name="device_waiting">Offline · connects automatically when it\'s back</string>
     <string name="device_waiting_tv">Offline · connects automatically when it\'s back (press again to cancel)</string>
     <string name="device_rename">Rename</string>
     <string name="device_auto_privacy">Start privacy mode when connecting</string>
     <string name="device_auto_host_mute">Mute host speakers when connecting</string>
-    <string name="copy_code">Copy control code</string>
+    <string name="copy_code">Copy device ID</string>
     <string name="device_delete_title">Remove device?</string>
-    <string name="device_delete_text">Remove “%1$s” from My devices. You\'ll need its control code to connect again.</string>
+    <string name="device_delete_text">Remove “%1$s” from My devices. It can reappear after refreshing if this account still has access.</string>
     <string name="device_deleted">Removed</string>
     <string name="action_restart">Restart</string>
     <string name="action_shutdown">Shut down</string>
@@ -99,7 +99,7 @@
     <!-- Share tab -->
     <string name="share_title">Share this phone</string>
     <string name="share_intro_title">Get remote help</string>
-    <string name="share_intro_body">Others enter your control code in Airhand to see your screen. They also need a pairing code the first time. Only share these codes with people you trust.</string>
+    <string name="share_intro_body">Once you start sharing, authorized accounts can see and connect to this device from their device list in Airhand to view its screen and hear its sound.</string>
     <string name="share_control_active">Remote control is on. Others can operate this phone.</string>
     <string name="share_start">Start sharing screen</string>
     <string name="share_cancelled">Cancelled, sharing didn\'t start</string>
@@ -767,6 +767,10 @@
     <string name="problem_host_busy">The other device has too many connections</string>
     <string name="problem_server_timeout">The server didn\'t answer in time</string>
     <string name="problem_host_offline">The device is offline</string>
+    <string name="problem_approval_denied">The administrator denied the connection request</string>
+    <string name="problem_approval_expired">The administrator approval expired, please connect again</string>
+    <string name="problem_host_denied">The remote user denied this connection</string>
+    <string name="problem_policy_denied">The connection was denied by policy</string>
     <string name="problem_host_key_changed">The other device\'s identity differs from the last connection: it may have reinstalled Airhand, or someone may be impersonating it. Once you\'ve confirmed it was reinstalled, enter its current pairing code to pair again</string>
     <string name="problem_pairing_required">First connection to this device: enter its pairing code, shown on Airhand\'s home page on a computer or under Share screen in Airhand on a phone</string>
     <string name="problem_pairing_failed">Wrong pairing code, check the one shown on the other device</string>
@@ -803,4 +807,42 @@
     <string name="tv_scale_fit">Fit</string>
     <string name="tv_scale_fill">Fill (crop edges)</string>
     <string name="tv_scale_stretch">Stretch</string>
+
+    <!-- v11 device & account -->
+    <string name="account_section">Device &amp; account</string>
+    <string name="account_control_url">Control plane URL</string>
+    <string name="account_control_url_hint">https://host:38443</string>
+    <string name="account_ca">Control plane CA certificate</string>
+    <string name="account_ca_hint">PEM certificate of the control plane root CA; leave empty to use system roots</string>
+    <string name="account_ca_none">Using system roots</string>
+    <string name="account_ca_set">Custom CA certificate set</string>
+    <string name="account_device_name">Device name</string>
+    <string name="account_register">Register device</string>
+    <string name="account_register_again">Register again</string>
+    <string name="account_register_again_text">Registering again creates a new device identity; the old certificate stops working. Continue?</string>
+    <string name="account_register_hint">After registering, an administrator must approve this device in the control plane.</string>
+    <string name="account_registering">Waiting for administrator approval…</string>
+    <string name="account_device_id">Device ID</string>
+    <string name="account_status">Account</string>
+    <string name="account_login">Sign in</string>
+    <string name="account_login_required">Sign in to the control plane account to load devices</string>
+    <string name="account_session_expired">Sign-in expired. Sign in again.</string>
+    <string name="account_email">Email</string>
+    <string name="account_password">Password</string>
+    <string name="account_logout">Sign out</string>
+    <string name="account_logout_text">Sign out on this device? The device registration and certificate stay.</string>
+    <string name="account_logged_in">Signed in as %1$s</string>
+    <string name="account_refresh">Refresh</string>
+    <string name="account_waiting_approval">Waiting for administrator approval…</string>
+    <string name="account_waiting_host">Waiting for the remote device to accept…</string>
+    <string name="account_setup_required">Register this device and sign in under Settings → Network &amp; device</string>
+    <string name="account_no_devices">No devices are available for this account</string>
+    <string name="share_not_registered">Register this device and sign in under Settings → Network &amp; device before sharing</string>
+    <string name="host_consent_title">Allow remote connection?</string>
+    <string name="host_consent_text">%1$s (%2$s) wants to connect to this device.</string>
+    <string name="host_consent_accept">Allow</string>
+    <string name="host_consent_deny">Deny</string>
+    <string name="problem_not_enrolled">Register this device first (Settings → Network &amp; device)</string>
+    <string name="problem_login_required">Sign in to your control plane account first</string>
+    <string name="problem_not_ready">Waiting for the control plane configuration, try Refresh in Settings → Network &amp; device</string>
 </resources>

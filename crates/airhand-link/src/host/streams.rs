@@ -1,7 +1,7 @@
 //! 被控端一个会话的链路：回答端到端握手、开本端的通道、读写任务、直连任务、结束。会话里收发什么、什么时候发，
 //! 见 [`super::session`]。
 //!
-//! 发出握手的决定就开通道、交给会话，不等控制端的确认（见 `airhand_proto::handshake` 的"确认"）：确认是控制端
+//! 发出握手的决定就开通道、交给会话，不等控制端的确认（见 `airhand_proto::intro` 的"确认"）：确认是控制端
 //! 在控制通道上发的第一帧，读任务解开它时告诉会话（[`ControllerReceiver::confirmation`]），解不开就结束。
 //!
 //! Ping 和画面确认是控制数据报（`airhand_proto::session::ControllerDatagram`），在读任务里就处理掉（[`Express`]），
@@ -18,14 +18,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use airhand_proto::datagram;
-use airhand_proto::framing;
-use airhand_proto::handshake::{Confirm, ExtensionPosition, PublicKey, SessionMode};
+use airhand_proto::intro::{ExtensionPosition, PublicKey, SessionMode};
 use airhand_proto::session::{
     ControllerDatagram, ControllerMsg, DirectOffer, HostDatagram, InputEvent, MAX_CLIPBOARD_TEXT,
     QualitySettings, StreamView,
 };
 use airhand_proto::{MAX_STREAMS, SessionLane};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -41,11 +40,11 @@ use crate::files::Files;
 use crate::lanes::{Via, first_stream, open_lane};
 use crate::merge::Merge;
 use crate::paths::{DatagramSender, Paths};
-use crate::secure::{self, Admission, Gate, Opener, ResponderParams, STEP_TIMEOUT};
+use crate::secure::{self, AcceptParams, Admission, Gate, Opener, STEP_TIMEOUT};
 use crate::tasks::OwnedTask;
 use crate::transport::{next_msg, open_datagram};
 use airhand_proto::files::FileMsg;
-use airhand_proto::handshake::RoutePolicy;
+use airhand_proto::intro::RoutePolicy;
 use airhand_proto::session::HostMsg;
 
 /// 被控端一个会话的链路。
@@ -124,7 +123,7 @@ impl ControllerReceiver {
         }
     }
 
-    /// 控制端的确认（控制通道上的第一帧，见 `airhand_proto::handshake` 的"确认"）：解开了就到，这时才算它真的在连；
+    /// 控制端的确认（控制通道上的第一帧，见 `airhand_proto::intro` 的"确认"）：解开了就到，这时才算它真的在连；
     /// 读任务没等到确认就结束了（解不开：多半是重放的握手消息）就是 `Err`。只能取一次（再取的马上是 `Err`）
     pub fn confirmation(&mut self) -> oneshot::Receiver<()> {
         std::mem::replace(&mut self.confirm, oneshot::channel().1)
@@ -320,6 +319,10 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             Request::VirtualLayout(monitors)
         }
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
+        ControllerMsg::ToolPermit { req_id, tool, scope, args_digest } => {
+            Request::ToolPermit { req_id, tool, scope, args_digest }
+        }
+        ControllerMsg::ToolRelease { scope } => Request::ToolRelease { scope },
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）；对方版本新增的终端消息跳过
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) | ControllerMsg::Terminal(None) => {
             return None;
@@ -364,7 +367,7 @@ pub struct Admitted {
     /// 控制端自己报的名称（空字符串表示不知道）和系统：在加密的握手里，服务器改不了
     pub name: String,
     pub os: String,
-    /// 安全码：控制端显示的是同一个，两边的人可以对一下（见 `airhand_proto::handshake`）
+    /// 安全码：控制端显示的是同一个，两边的人可以对一下（见 `airhand_proto::intro`）
     pub safety: String,
     /// 为什么让它进来（刚配对的还是配对过的）
     pub admission: Admission,
@@ -393,18 +396,18 @@ impl HostStreams {
         let session_id = inc.session_id;
         let conn = &inc.conn;
         let (mut inbox, registration) = inc.router.register(session_id);
-        // 握手的回答写进本端的控制通道；控制端要等收到回答才开它的，用到时再等
-        let mut send = open_lane(conn, session_id, SessionLane::Control).await?;
-        let (r, control_in) = secure::respond(
-            &inc.init,
-            &mut send,
-            first_stream(&mut inbox.control, STEP_TIMEOUT),
-            ResponderParams {
-                code: inc.code,
+        // v11：控制端先开控制通道，第一帧是 ControllerIntro；读完后再开本端的控制通道
+        let mut control_in = first_stream(&mut inbox.control, STEP_TIMEOUT).await?;
+        let r = secure::respond(
+            &mut control_in,
+            AcceptParams {
                 gate,
+                peer: inc.peer_key,
+                safety: inc.safety.clone(),
             },
         )
         .await?;
+        let send = open_lane(conn, session_id, SessionLane::Control).await?;
         let admitted = Admitted {
             key: r.secured.peer,
             name: r.intro.name.chars().take(64).collect(),
@@ -459,16 +462,16 @@ impl HostStreams {
             audio: (audio_rx, secured.audio.sealer),
         })));
         // 读任务：读一帧不是取消安全的，单独放在一个任务里，通过信箱交给会话。
-        // 控制端的控制通道握手时已经等到了的（Noise_XX）先放进去，没等到的（Noise_IK）之后从信箱来
+        // 控制端的控制通道第一条流已经读过 ControllerIntro，后续帧从同一条流继续读
         let mut control = Merge::new(SessionLane::Control, r.opener, inbox.control);
-        if let Some(s) = control_in {
-            control.add(s, Via::Relay)?;
-        }
+        control.add(control_in, Via::Relay)?;
         let bulk = Merge::new(SessionLane::Bulk, secured.bulk.opener, inbox.bulk);
         let capacity = 4 * 1024 * 1024 / SessionLane::Control.max_frame_size();
         let (control_tx, control_rx) = mpsc::channel(capacity);
         let (bulk_tx, bulk_rx) = mpsc::channel(2);
+        // v11 没有单独的确认帧：ControllerIntro 已在 respond 中校验，这里立即视为已确认
         let (confirm_tx, confirm_rx) = oneshot::channel();
+        let _ = confirm_tx.send(());
         let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
         let pong = datagrams.clone();
         let express =
@@ -514,6 +517,8 @@ impl HostStreams {
                     acks: express.acks.clone(),
                     keyframe: control_tx.downgrade(),
                     started: started.clone(),
+                    grant_id: inc.grant_id,
+                    controller_device_id: Some(inc.controller_device_id),
                 })))
             });
         let camera = crate::camera::receive(
@@ -529,7 +534,6 @@ impl HostStreams {
             datagrams: (inbox.datagrams, secured.datagrams.opener),
             mic: (inbox.audio, secured.audio.opener),
             express,
-            confirm: confirm_tx,
             control_tx,
             bulk_tx,
             answers: answers_tx,
@@ -625,8 +629,6 @@ struct Readers {
     /// 控制端麦克风的声音数据报（整个数据报，还是密文）和它们的解密端
     mic: (mpsc::Receiver<Bytes>, Opener),
     express: Express,
-    /// 解开了控制端的确认
-    confirm: oneshot::Sender<()>,
     control_tx: mpsc::Sender<Request>,
     bulk_tx: mpsc::Sender<Request>,
     /// 直连的回答交给直连任务
@@ -647,7 +649,6 @@ async fn read_all(r: Readers) -> Result<()> {
         datagrams: (mut datagrams, mut opener),
         mic: (mut mic_rx, mut mic_opener),
         express,
-        confirm,
         control_tx,
         bulk_tx,
         answers,
@@ -735,15 +736,8 @@ async fn read_all(r: Readers) -> Result<()> {
         std::future::pending::<Result<()>>().await
     };
     let control = async {
-        // 第一帧是控制端的确认（见 airhand_proto::handshake 的"确认"）：解得开它，这个控制端才是真的在连
-        let Some(first) = control.next().await? else {
-            return Ok(());
-        };
-        let _: Confirm = framing::decode_known(&first.data)
-            .context("the controller's first frame isn't a handshake confirmation")?;
-        express.heard();
-        let _ = confirm.send(());
-        // 这一串过时的输入已经换成了一个"释放所有按键"
+        // v11 没有单独确认帧：ControllerIntro 已在 open/respond 中校验并消费（计数 0），
+        // 这里从第一条 ControllerMsg（计数 1）开始读。
         let mut released = false;
         while let Some(m) = next_msg::<ControllerMsg>(&mut control, SessionLane::Control).await? {
             express.heard();
@@ -1152,7 +1146,6 @@ mod tests {
             datagrams: (dgram_rx, test_lane(false).1),
             mic: (mic_rx, test_lane(false).1),
             express: express.clone(),
-            confirm: oneshot::channel().0,
             control_tx: mpsc::channel(1).0,
             bulk_tx: mpsc::channel(1).0,
             answers: mpsc::channel(1).0,
@@ -1198,69 +1191,50 @@ mod tests {
         reader.abort();
     }
 
-    /// 读任务：控制通道上的第一帧必须是确认，解得开才告诉会话；之后的消息照常
+    /// 读任务：控制通道上的消息交给会话（v11 没有单独确认帧，ControllerIntro 已在 respond 里消费）
     #[tokio::test]
-    async fn the_first_control_frame_must_be_the_confirmation() {
+    async fn control_lane_messages_reach_the_session() {
         use crate::secure::test_lane;
-        for genuine in [true, false] {
-            let (mut sealer, opener) = test_lane(true);
-            let (frames_tx, frames) = mpsc::unbounded_channel();
-            let control = Merge::new(SessionLane::Control, opener, frames);
-            let (_bulk_frames, bulk_frames) = mpsc::unbounded_channel();
-            let bulk = Merge::new(SessionLane::Bulk, test_lane(true).1, bulk_frames);
-            // 控制端的控制通道：一条真的单向流（Merge 只认 QUIC 的流），用进程内的两个 QUIC 端点
-            let (client, server) = crate::tests::quic_pair().await;
-            let mut send = client.open_uni().await.unwrap();
-            let first = if genuine {
-                let mut f = framing::encode(&Confirm::default());
-                sealer.seal_frame(&mut f).unwrap();
-                f
-            } else {
-                // 重放握手消息的一方没有会话密钥：拿不出确认
-                framing::frame(&[0u8; 40])
-            };
-            send.write_all(&first).await.unwrap();
-            let mut next = framing::encode(&ControllerMsg::SelectDisplay { index: 3 });
-            sealer.seal_frame(&mut next).unwrap();
-            send.write_all(&next).await.unwrap();
-            // 对方写了东西，这边才接得到这条流
-            frames_tx
-                .send(crate::lanes::LaneStream {
-                    recv: server.accept_uni().await.unwrap(),
-                    via: Via::Relay,
-                })
-                .ok();
+        let (mut sealer, opener) = test_lane(true);
+        let (frames_tx, frames) = mpsc::unbounded_channel();
+        let control = Merge::new(SessionLane::Control, opener, frames);
+        let (_bulk_frames, bulk_frames) = mpsc::unbounded_channel();
+        let bulk = Merge::new(SessionLane::Bulk, test_lane(true).1, bulk_frames);
+        // 控制端的控制通道：一条真的单向流（Merge 只认 QUIC 的流），用进程内的两个 QUIC 端点
+        let (client, server) = crate::tests::quic_pair().await;
+        let mut send = client.open_uni().await.unwrap();
+        let mut next =
+            airhand_proto::framing::encode(&ControllerMsg::SelectDisplay { index: 3 });
+        sealer.seal_frame(&mut next).unwrap();
+        send.write_all(&next).await.unwrap();
+        // 对方写了东西，这边才接得到这条流
+        frames_tx
+            .send(crate::lanes::LaneStream {
+                recv: server.accept_uni().await.unwrap(),
+                via: Via::Relay,
+            })
+            .ok();
 
-            let (control_tx, mut control_rx) = mpsc::channel(4);
-            let (confirm, mut confirmed) = oneshot::channel();
-            let (_dgram_tx, dgram_rx) = mpsc::channel(1);
-            let (_mic_tx, mic_rx) = mpsc::channel(1);
-            let reader = tokio::spawn(read_all(Readers {
-                session_id: 1,
-                control,
-                bulk,
-                files: None,
-                datagrams: (dgram_rx, test_lane(false).1),
-                mic: (mic_rx, test_lane(false).1),
-                express: Express::new(|_| {}),
-                confirm,
-                control_tx,
-                bulk_tx: mpsc::channel(1).0,
-                answers: mpsc::channel(1).0,
-                echoes: mpsc::channel(1).0,
-            }));
-            if genuine {
-                (&mut confirmed).await.unwrap();
-                assert_eq!(
-                    control_rx.recv().await,
-                    Some(Request::View(vec![StreamView::display(3)]))
-                );
-                reader.abort();
-            } else {
-                assert!(reader.await.unwrap().is_err());
-                assert!(confirmed.await.is_err());
-                assert!(control_rx.recv().await.is_none());
-            }
-        }
+        let (control_tx, mut control_rx) = mpsc::channel(4);
+        let (_dgram_tx, dgram_rx) = mpsc::channel(1);
+        let (_mic_tx, mic_rx) = mpsc::channel(1);
+        let reader = tokio::spawn(read_all(Readers {
+            session_id: 1,
+            control,
+            bulk,
+            files: None,
+            datagrams: (dgram_rx, test_lane(false).1),
+            mic: (mic_rx, test_lane(false).1),
+            express: Express::new(|_| {}),
+            control_tx,
+            bulk_tx: mpsc::channel(1).0,
+            answers: mpsc::channel(1).0,
+            echoes: mpsc::channel(1).0,
+        }));
+        assert_eq!(
+            control_rx.recv().await,
+            Some(Request::View(vec![StreamView::display(3)]))
+        );
+        reader.abort();
     }
 }

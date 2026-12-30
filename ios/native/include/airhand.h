@@ -24,6 +24,9 @@ char *ah_check_fingerprint(const char *fp);
 void ah_string_free(char *s);
 void ah_bytes_free(uint8_t *p, size_t len);
 
+// ── v11 设备账号（见 airhand_mobile::device::command；阻塞调用，后台线程调用） ──
+char *ah_device_call(const char *config, const char *cmd);
+
 // ── 控制端 ──
 int64_t ah_ctl_start(const char *cfg, char **err);
 void ah_ctl_stop(int64_t h);

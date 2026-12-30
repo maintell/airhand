@@ -15,6 +15,7 @@ import {
   toProblem,
   type AvailableTerminal,
   type Command,
+  type ConnectionGate,
   type Platform,
   type Problem,
   type ResumeToken,
@@ -39,7 +40,7 @@ const MAX_RETRIES = 30;
 const GIVE_UP = new Set<Problem["kind"]>([
   "codeNotFound", "rateLimited", "invalidCode", "kicked",
   "hostKeyChanged", "pairingRequired", "pairingFailed", "pairingUnavailable", "peerIncompatible",
-  "terminalUnavailable",
+  "terminalUnavailable", "approvalDenied", "approvalExpired", "hostDenied", "policyDenied",
 ]);
 const NO_SERVER = new Set<Problem["kind"]>(["notConnected", "serverLost", "serverUnreachable", "consoleLost"]);
 /** 显示了这么多还没确认就马上确认，不然攒一会儿（对方的窗口是 128 KiB） */
@@ -142,6 +143,10 @@ export class TerminalSession {
   private readonly link: SessionTarget["link"];
   state: SessionState = "connecting";
   closedReason: Problem | null = null;
+  /** v11：连接正在等待管理员审批或被控端本机同意 */
+  gate: ConnectionGate | null = null;
+  /** 主页正在进行的连接：把关卡状态同步到主页覆盖层 */
+  onGate: ((gate: ConnectionGate | null) => void) | null = null;
   sid: number | null = null;
   hostName = "";
   hostOs = "";
@@ -254,6 +259,8 @@ export class TerminalSession {
       } else this.onEvent(ev);
     };
     this.attemptAt = performance.now();
+    this.gate = null;
+    this.onGate?.(null);
     let info;
     try {
       info = await this.link.connect(
@@ -271,8 +278,16 @@ export class TerminalSession {
         null,
         onEvent,
         false,
+        (gate) => {
+          if (!this.attempt.accepts(gen) || this.disposed) return;
+          this.gate = gate;
+          this.emit();
+          this.onGate?.(gate);
+        },
       );
     } catch (e) {
+      this.gate = null;
+      this.onGate?.(null);
       if (!this.attempt.accepts(gen) || this.disposed) return;
       throw e;
     } finally {
@@ -288,6 +303,8 @@ export class TerminalSession {
     this.pairing = null;
     this.connectedOnce = true;
     this.sid = info.sid;
+    this.gate = null;
+    this.onGate?.(null);
     this.hostName = info.hostName;
     this.hostOs = info.hostOs;
     this.retries = 0;
@@ -381,9 +398,9 @@ export class TerminalSession {
     this.connect().catch((e) => this.scheduleRetry(toProblem(e)));
   }
 
-  /** 服务器通知：控制码为 `code` 的被控端重新上线了 */
-  hostOnline(code: number) {
-    if (code !== this.codeNum || this.disposed) return;
+  /** 服务器通知：控制码（v10）或设备 UUID（v11）对应的被控端重新上线了 */
+  hostOnline(code: number | string) {
+    if ((Number(code) !== this.codeNum && String(code) !== this.code) || this.disposed) return;
     this.onlineAt = performance.now();
     if (this.state === "waiting") this.retryNow();
   }

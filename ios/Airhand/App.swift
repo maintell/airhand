@@ -65,6 +65,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
 struct RootView: View {
     @Bindable var app: AppModel
+    @State private var answeredConsent: String?
+
+    /// v11 远端请求连接本机、需要本机用户同意（在任意页面都弹出）
+    private var consentRequest: HostLive.Consent? {
+        guard let c = app.hostLive?.consent, c.sessionId != answeredConsent else { return nil }
+        return c
+    }
 
     var body: some View {
         TabView(selection: $app.tab) {
@@ -98,6 +105,20 @@ struct RootView: View {
         .sheet(item: $app.pairingFor) { req in
             PairingSheet(app: app, request: req)
                 .presentationDetents([.medium, .large])
+        }
+        .alert(L.t("host_consent_title"),
+               isPresented: Binding(get: { consentRequest != nil }, set: { if !$0 { answeredConsent = app.hostLive?.consent?.sessionId } }),
+               presenting: consentRequest) { req in
+            Button(L.t("host_consent_accept")) {
+                answeredConsent = req.sessionId
+                HostCommand.send("consent", sessionId: req.sessionId, accept: true)
+            }
+            Button(L.t("host_consent_deny"), role: .cancel) {
+                answeredConsent = req.sessionId
+                HostCommand.send("consent", sessionId: req.sessionId, accept: false)
+            }
+        } message: { req in
+            Text(L.t("host_consent_text", req.name.isEmpty ? L.t("unknown_device") : req.name, req.ip))
         }
     }
 }

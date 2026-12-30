@@ -13,11 +13,11 @@ import type {
   Codec,
   Command,
   ConnectOptions,
+  ConnectionGate,
   DevicePresence,
   FileEntry,
   FileError,
   Problem,
-  ResumeToken,
   SavedDevice,
   ServerState,
   SessionEvent,
@@ -91,8 +91,10 @@ type Incoming =
   | { type: "server"; state: ServerState }
   | { type: "event"; ch: number; event: SessionEvent }
   | { type: "nativeVideo"; ch: number; generation: number; status: NativeVideoStatus }
-  | { type: "hostOnline"; code: number }
-  | { type: "devicePresence"; generation: number; online: number[]; offline: number[] }
+  | { type: "hostOnline"; code?: number; deviceId?: string }
+  | { type: "connectPending"; ch: number; approvalId: string; expiresAtMs: number }
+  | { type: "hostConsentPending"; ch: number }
+  | { type: "devicePresence"; generation: number; online: (number | string)[]; offline: (number | string)[] }
   /** 被控端要这里复制的文件（见 files.ts）：列出目录 */
   | { type: "fileList"; req: number; path: string[] }
   /** 读一块（二进制地答 `3 | req | 错误 | 数据`） */
@@ -114,7 +116,9 @@ interface Pending {
 
 interface DeviceWatch {
   server: string;
-  devices: { code: number; resume: ResumeToken }[];
+  saved: readonly SavedDevice[];
+  /** 当前订阅的键（v10 控制码数字 / v11 设备 UUID） */
+  keys: (number | string)[];
   update: (presence: DevicePresence) => void;
   generation?: number;
 }
@@ -125,6 +129,8 @@ interface Chan {
   sid: number | null;
   view: MediaView | null;
   onEvent: (ev: SessionEvent) => void;
+  /** v11：连接进入等待管理员审批 / 被控端本机同意状态 */
+  onGate?: (gate: ConnectionGate) => void;
 }
 
 /** 与控制端服务的连接断了 */
@@ -151,7 +157,9 @@ export class ConsoleLink {
   private views = new Map<number, ViewOutput>();
   private status: ServerState = { state: "connecting" };
   private statusListeners = new Set<(s: ServerState) => void>();
-  private onlineListeners = new Set<(code: number) => void>();
+  private onlineListeners = new Set<(code: number | string) => void>();
+  /** 控制台协议版本：0 为 v10（控制码）；11 为 v11（设备 UUID） */
+  private protocol = 0;
   private deviceWatch?: DeviceWatch;
   private watchGeneration = 0;
   /** 到控制端服务的往返时间（毫秒，平滑后） */
@@ -238,7 +246,7 @@ export class ConsoleLink {
     this.worker.postMessage(m, transfer);
   }
 
-  private call<T>(cmd: string, args: object = {}): Promise<T> {
+  private call<T>(cmd: string, args: object = {}, timeoutMs = CALL_TIMEOUT_MS): Promise<T> {
     if (!this.connected) return Promise.reject(LOST);
     if (this.pending.size >= MAX_PENDING) {
       this.post({ t: "close", reason: "too many pending calls" });
@@ -251,7 +259,7 @@ export class ConsoleLink {
         reject(LOST);
         // 回复丢了（不应该发生）：断开重来，免得那边留下没人管的会话
         this.post({ t: "close", reason: "command timeout" });
-      }, CALL_TIMEOUT_MS);
+      }, timeoutMs);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.post({ t: "send", text: JSON.stringify({ id, cmd, ...args }) });
     });
@@ -368,18 +376,35 @@ export class ConsoleLink {
         }
         return;
       }
-      case "hostOnline":
-        for (const l of this.onlineListeners) l(msg.code);
+      case "connectPending": {
+        // v11：连接正在等待管理员审批；继续等最终 reply（v11 下 connect 的超时已放宽）
+        this.chans.get(msg.ch)?.onGate?.({
+          kind: "approval",
+          approvalId: msg.approvalId,
+          expiresAtMs: msg.expiresAtMs,
+        });
         return;
+      }
+      case "hostConsentPending": {
+        // v11：控制面已授权，正在等被控端本机用户同意；继续等最终 reply
+        this.chans.get(msg.ch)?.onGate?.({ kind: "hostConsent" });
+        return;
+      }
+      case "hostOnline": {
+        const ref = msg.deviceId ?? msg.code;
+        if (ref !== undefined) for (const l of this.onlineListeners) l(ref);
+        return;
+      }
       case "devicePresence": {
         const watch = this.deviceWatch;
         if (!watch || watch.generation === undefined || msg.generation !== watch.generation
           || !Array.isArray(msg.online) || !Array.isArray(msg.offline)) return;
-        const online = new Set(msg.online);
-        const offline = new Set(msg.offline);
+        const online = new Set(msg.online.map(String));
+        const offline = new Set(msg.offline.map(String));
         const presence = new Map<string, boolean>();
-        for (const { code } of watch.devices) {
-          if (online.has(code) !== offline.has(code)) presence.set(String(code), online.has(code));
+        for (const key of watch.keys) {
+          const k = String(key);
+          if (online.has(k) !== offline.has(k)) presence.set(k, online.has(k));
         }
         watch.update(presence);
         return;
@@ -450,7 +475,9 @@ export class ConsoleLink {
     for (;;) {
       await this.whenOpen();
       try {
-        return await this.call<AppInfo>("appInfo");
+        const info = await this.call<AppInfo>("appInfo");
+        this.protocol = info.protocolVersion ?? 0;
+        return info;
       } catch (e) {
         if (e !== LOST) throw e;
       }
@@ -466,27 +493,44 @@ export class ConsoleLink {
     return () => void this.statusListeners.delete(cb);
   }
 
-  onHostOnline(cb: (code: number) => void): () => void {
+  onHostOnline(cb: (code: number | string) => void): () => void {
     this.onlineListeners.add(cb);
     return () => void this.onlineListeners.delete(cb);
   }
 
   watchDevices(server: string, saved: readonly SavedDevice[], update: (presence: DevicePresence) => void) {
-    const devices: DeviceWatch["devices"] = [];
+    const keys: (number | string)[] = [];
     const seen = new Set<string>();
     for (const { server: address, code, resume } of saved) {
-      if (!server || address !== server || !validControlCode(code) || seen.has(code)
-        || !Array.isArray(resume) || resume.length !== 16
-        || !resume.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) continue;
-      seen.add(code);
-      devices.push({ code: Number(code), resume });
-      if (devices.length === 128) break;
+      if (!server || address !== server || seen.has(code)) continue;
+      if (this.protocol >= 11) {
+        // v11：设备 UUID（不校验 6 位控制码、不需要重连凭证）
+        if (!/^[0-9a-f-]{36}$/i.test(code)) continue;
+        seen.add(code);
+        keys.push(code);
+      } else {
+        if (!validControlCode(code) || !Array.isArray(resume) || resume.length !== 16
+          || !resume.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) continue;
+        seen.add(code);
+        keys.push(Number(code));
+      }
+      if (keys.length === 128) break;
     }
-    const watch = { server, devices, update };
+    const watch: DeviceWatch = { server, saved, keys, update };
     this.setDeviceWatch(watch);
     return () => {
       if (this.deviceWatch === watch) this.setDeviceWatch(undefined);
     };
+  }
+
+  /** 当前订阅发到线上去的设备列表：v11 为 UUID 字符串数组，v10 为 {code, resume}。 */
+  private watchPayload(watch: DeviceWatch): unknown[] {
+    if (this.protocol >= 11) return watch.keys;
+    return watch.keys.map((key) => {
+      const code = Number(key);
+      const device = watch.saved.find((d) => d.server === watch.server && Number(d.code) === code);
+      return { code, resume: device?.resume ?? [] };
+    });
   }
 
   private nextWatchGeneration() {
@@ -505,13 +549,13 @@ export class ConsoleLink {
     watch.generation = undefined;
     watch.update(new Map());
     const generation = this.nextWatchGeneration();
-    if (!watch.devices.length || !this.connected || this.status.state !== "connected") return;
+    if (!watch.keys.length || !this.connected || this.status.state !== "connected") return;
     // 修改主服务器时设置可能已经更新，原 WebSocket 却还没断开。用当前连接的
     // appInfo 核对目标，不能用跨连接重试的 appInfo()，也不能把旧凭证发给新中转。
     void this.call<AppInfo>("appInfo").then(({ server }) => {
       if (watch !== this.deviceWatch || generation !== this.watchGeneration || server !== watch.server) return;
       watch.generation = generation;
-      this.post({ t: "send", text: JSON.stringify({ cmd: "watchDevices", generation, devices: watch.devices }) });
+      this.post({ t: "send", text: JSON.stringify({ cmd: "watchDevices", generation, devices: this.watchPayload(watch) }) });
     }).catch(() => { /* 断开时清空，重连后再订阅 */ });
   }
 
@@ -550,15 +594,20 @@ export class ConsoleLink {
     view: MediaView | null,
     onEvent: (ev: SessionEvent) => void,
     clipboard: boolean,
+    onGate?: (gate: ConnectionGate) => void,
   ): Promise<SessionInfo> {
     const ch = this.nextCh++;
-    const chan: Chan = { sid: null, view, onEvent };
+    const chan: Chan = { sid: null, view, onEvent, ...(onGate ? { onGate } : {}) };
     this.chans.set(ch, chan);
     // 先告诉 Worker 这个 ch 的画面画在哪里：会话的第一批数据可能比 connect 的回复先到（终端会话没有画面）
     if (view) this.post({ t: "bind", ch, id: view.id });
     try {
-      // connect 命令是控制码、ch、剪贴板开关加上 ConnectOptions 的字段（和 Android 一样）
-      const info = await this.call<SessionInfo>("connect", { ...opts, code, ch, clipboard });
+      // connect 命令：v10 用 `code`（控制码）；v11 用 `deviceId`（目标设备 UUID），且要等审批，
+      // 超时放宽到 10 分钟（最终由控制面审批到期时间/中继断开决定结果）。
+      const args = this.protocol >= 11
+        ? { ...opts, deviceId: code, ch, clipboard, resume: null, hostKey: null, pairing: null }
+        : { ...opts, code, ch, clipboard };
+      const info = await this.call<SessionInfo>("connect", args, this.protocol >= 11 ? 600_000 : CALL_TIMEOUT_MS);
       chan.sid = info.sid;
       if (this.chans.get(ch) === chan) this.post({ t: "sid", ch, sid: info.sid });
       return info;

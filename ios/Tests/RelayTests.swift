@@ -9,46 +9,43 @@ final class RelayTests: XCTestCase {
     private let b = String(repeating: "12", count: 32)
 
     func testDeviceWatchFiltersCredentialsAndKeepsMostRecent128() throws {
-        let token = String(repeating: "ab", count: 16)
+        let ids = (0..<130).map { String(format: "01a2bc92-d08a-7e05-8b3c-3e5fd8%06x", UInt32($0)) }
         var watch = DeviceWatch(server: home)
         var list = [
-            SavedDevice(code: "500000", name: "Other", resume: String(repeating: "cd", count: 16), server: work),
-            SavedDevice(code: "123456", name: "Legacy", resume: token),
-            SavedDevice(code: "012345", name: "Invalid", resume: token, server: home),
-            SavedDevice(code: "234567", name: "Short", resume: "ab", server: home),
-            SavedDevice(code: "345678", name: "Signed", resume: String(repeating: "-1", count: 16), server: home),
+            SavedDevice(code: "500000", name: "Legacy", server: home),
+            SavedDevice(code: ids[0], name: "Other", server: work),
+            SavedDevice(code: "not-a-uuid", name: "Invalid", server: home),
         ]
-        for i in 0..<130 {
-            list.append(SavedDevice(code: String(500000 + i), name: "Desk", resume: token, server: home))
-        }
+        for id in ids { list.append(SavedDevice(code: id, name: "Desk", server: home)) }
         XCTAssertNil(watch.replace(list))
         let command = try XCTUnwrap(watch.setConnected(true))
         let wire = try XCTUnwrap(Json.parse(Json.string(command)))
         XCTAssertEqual(wire.str("cmd"), "watchDevices")
         let targets = try XCTUnwrap(wire["devices"] as? [JSON])
-        XCTAssertEqual(targets.compactMap { $0.int("code") }, Array(500000...500127))
-        XCTAssertEqual(targets.first?["resume"] as? [Int], Array(repeating: 0xab, count: 16))
+        XCTAssertEqual(targets.count, 128)
+        XCTAssertEqual(targets.first?.str("deviceId"), ids[0])
+        XCTAssertEqual(targets.last?.str("deviceId"), ids[127])
         list[5].alias = "Renamed"
         XCTAssertNil(watch.replace(list))
     }
 
     func testDevicePresenceReplacementAndDisconnect() throws {
-        let token = String(repeating: "ab", count: 16)
-        var first = SavedDevice(code: "123456", name: "First", resume: token, server: home)
-        let second = SavedDevice(code: "234567", name: "Second", resume: token, server: home)
+        let id1 = "01a2bc92-d08a-7e05-8b3c-3e5fd8480c5f"
+        let id2 = "01a2bc92-d08a-7e05-8b3c-3e5fd8480c60"
+        let first = SavedDevice(code: id1, name: "First", server: home)
+        let second = SavedDevice(code: id2, name: "Second", server: home)
         var watch = DeviceWatch(server: home)
         XCTAssertNil(watch.setConnected(true))
         let initial = try XCTUnwrap(watch.replace([first, second])?.int("generation"))
-        let event: JSON = ["generation": initial, "online": [123456, 999999], "offline": [234567]]
+        let event: JSON = ["generation": initial, "online": [id1, "99999999-9999-4999-8999-999999999999"], "offline": [id2]]
         watch.apply(event)
         XCTAssertEqual(watch.presence, [first.id: true, second.id: false])
-        watch.apply(["generation": initial, "online": [234567], "offline": [Int]()])
+        watch.apply(["generation": initial, "online": [id2], "offline": [String]()])
         XCTAssertEqual(watch.presence, [second.id: true])
-        first.resume = String(repeating: "cd", count: 16)
-        let renewed = try XCTUnwrap(watch.replace([first, second])?.int("generation"))
+        let renewed = try XCTUnwrap(watch.replace([first])?.int("generation"))
         watch.apply(event)
         XCTAssertTrue(watch.presence.isEmpty)
-        let fresh: JSON = ["generation": renewed, "online": [123456], "offline": [Int]()]
+        let fresh: JSON = ["generation": renewed, "online": [id1], "offline": [String]()]
         watch.apply(fresh)
         XCTAssertEqual(watch.presence, [first.id: true])
         let disconnected = try XCTUnwrap(watch.setConnected(false))

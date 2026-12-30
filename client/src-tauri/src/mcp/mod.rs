@@ -4,44 +4,56 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use airhand_link::Problem;
-use airhand_mcp::{McpDevice, McpEnv};
+use airhand_mcp::McpEnv;
 use serde::Serialize;
 use tauri::Manager;
 use tokio::sync::watch;
 
-/// 当前中转服务器下保存的设备
-fn devices_for_current_relay() -> Vec<McpDevice> {
-    let primary = crate::config::read_text()
-        .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
-        .map(|d| crate::config::configured_server(&d).to_string())
-        .unwrap_or_default();
-    crate::devices::load()
-        .into_iter()
-        .filter(|d| d.server == primary)
-        .map(|d| McpDevice {
-            server: d.server,
-            code: d.code,
-            alias: d.alias,
-            name: d.name,
-            os: d.os,
-            resume: d.resume,
-            host_key: d.host_key,
-        })
-        .collect()
-}
-
-/// 组装 MCP 环境；返回的新控制端密钥（如果有）由调用方按既有方式保存
+/// 组装 MCP 环境；返回的新控制端密钥（如果有）由调用方按既有方式保存。
+///
+/// v11：可连接设备（UUID）来自控制面 `/api/v1/device/targets`，需要通过控制面登录拿到 UserToken；
+/// 桌面端尚未接入 v11 控制面登录前先返回空列表（迁移计划见 M5）。
 pub fn build_env() -> (McpEnv, Option<String>) {
-    let link = crate::config::link();
+    let link = crate::config::link_for_controller();
     let (identity, new_key) = crate::config::controller_identity();
     let env = McpEnv {
         link,
         identity,
-        devices: devices_for_current_relay(),
+        devices: crate::device::mcp_devices(),
         version: crate::config::VERSION.to_string(),
         session_guard: crate::console::session_guard(),
+        token_watch: Some(crate::device::watch_auth()),
     };
     (env, new_key)
+}
+
+/// 登录/设备/目标设备变化后重建应用内的 MCP HTTP 服务（未启用或未运行时什么也不做）。
+/// `airhand mcp`（stdio）每次启动会重新读取配置和令牌。
+pub async fn refresh_runtime(app: tauri::AppHandle) {
+    let cfg = crate::config::mcp_settings();
+    if !cfg.enabled {
+        return;
+    }
+    let state = app.state::<crate::AppState>();
+    if state.mcp.inner.lock().unwrap().server.is_none() {
+        return;
+    }
+    let Some(token) = cfg.token else {
+        return;
+    };
+    state.mcp.stop();
+    match start_http(app.clone(), cfg.port, token).await {
+        Ok(running) => {
+            let mut inner = state.mcp.inner.lock().unwrap();
+            inner.server = Some(running);
+            inner.error = None;
+        }
+        Err(e) => {
+            let mut inner = state.mcp.inner.lock().unwrap();
+            inner.server = None;
+            inner.error = Some(e);
+        }
+    }
 }
 
 /// 把新生成的控制端密钥存进 config.toml（Windows 全用户安装走服务管道）
@@ -64,6 +76,11 @@ pub fn cli_stdio() -> i32 {
     {
         eprintln!("airhand mcp: can't save the controller identity ({e:#}); pairing may repeat after restarts");
     }
+    // stdio 是独立进程：桌面端续期后会把新令牌加密写入 config.toml，这里定期重新读取并解封
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        crate::device::reload_auth_from_config();
+    });
     airhand_mcp::run_stdio(env)
 }
 

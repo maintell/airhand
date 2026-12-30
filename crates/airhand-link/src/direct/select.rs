@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use airhand_proto::handshake::RoutePolicy;
+use airhand_proto::intro::RoutePolicy;
 use airhand_proto::session::{PathReport, PathState};
 use tokio::time::Instant;
 

@@ -102,6 +102,14 @@ async fn hosting() -> i32 {
     };
     // 剪贴板里的文件交给托盘（见 super::clip）
     tauri::async_runtime::spawn(super::clip::serve());
+    // 没有托盘登录时也要保证设备证书在到期前续期（mTLS 只需要设备证书本身）
+    tauri::async_runtime::spawn_blocking(|| {
+        std::thread::sleep(Duration::from_secs(30));
+        loop {
+            crate::device::maybe_renew_certificate();
+            std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+        }
+    });
     listener.serve(hub, agent).await;
     NO_TRAY
 }

@@ -13,6 +13,9 @@ export function SessionOverlay({ s }: { s: Session }) {
   const [pairing, setPairing] = useState("");
   const needsPairing = requestsPairing(s.closedReason?.kind);
   const waiting = s.state === "waiting";
+  const gate = s.gate;
+  const approval = gate?.kind === "approval" ? gate : null;
+  const hostConsent = gate?.kind === "hostConsent";
   const reason = s.closedReason && problemText(s.closedReason);
   const close = <button type="button" className="ghost-btn" onClick={() => closeTab(s.id)}>{t("session.close")}</button>;
   return (
@@ -45,10 +48,20 @@ export function SessionOverlay({ s }: { s: Session }) {
         <div className="overlay-card">
           <span className="spinner large" />
           <h2 className="overlay-title" role="status">
-            {t(waiting ? "session.waiting" : s.state === "reconnecting" ? "session.reconnecting" : "session.connecting")}
+            {t(approval ? "session.approvalPending" : hostConsent ? "session.hostConsentPending" : waiting ? "session.waiting" : s.state === "reconnecting" ? "session.reconnecting" : "session.connecting")}
           </h2>
-          {(waiting || reason) && <p className="muted">{waiting ? t("session.waitingHint") : reason}</p>}
-          {!waiting && s.retries > 0 && <p className="muted small">{t("session.attempt", { n: s.retries })}</p>}
+          {approval ? (
+            <p className="muted">
+              {t("session.approvalPendingHint", {
+                time: new Date(approval.expiresAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+              })}
+            </p>
+          ) : hostConsent ? (
+            <p className="muted">{t("session.hostConsentPendingHint")}</p>
+          ) : (
+            (waiting || reason) && <p className="muted">{waiting ? t("session.waitingHint") : reason}</p>
+          )}
+          {!gate && !waiting && s.retries > 0 && <p className="muted small">{t("session.attempt", { n: s.retries })}</p>}
           <div className="overlay-actions">{close}</div>
         </div>
       )}

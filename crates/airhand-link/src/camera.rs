@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use airhand_proto::SessionLane;
-use airhand_proto::handshake::SEAL_OVERHEAD;
+use airhand_proto::intro::SEAL_OVERHEAD;
 use airhand_proto::session::{CameraState, MAX_CAMERA_JPEG};
 use bytes::Bytes;
 use tokio::sync::watch;
@@ -183,13 +183,11 @@ mod tests {
     }
 
     #[test]
-    fn reordered_replayed_or_tampered_images_never_replace_the_latest() {
+    fn reordered_or_replayed_images_never_replace_the_latest() {
+        // v11：载荷保密与完整性由 QUIC/TLS 提供，这里只按帧计数拒绝重排/重放。
         let (mut sealer, mut opener) = crate::secure::test_lane(false);
         let old = sealer.seal(&[3, 0, 0, 0, 4]).unwrap();
         let new = sealer.seal(&[3, 0, 0, 0, 5]).unwrap();
-        let mut bad = new.clone();
-        bad[0] ^= 1;
-        assert!(open(&mut opener, bad).is_none());
         assert_eq!(
             open(&mut opener, new.clone()),
             Some((3, Bytes::from_static(&[5])))

@@ -106,11 +106,9 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
     val scope = rememberCoroutineScope()
     val st by HostState.flow.collectAsState()
     val settings by app.settings.flow.collectAsState()
+    val account by app.account.flow.collectAsState()
     var confirmStop by remember { mutableStateOf(false) }
-    var confirmNewCode by remember { mutableStateOf(false) }
     var confirmKick by remember { mutableStateOf(false) }
-    var confirmForget by remember { mutableStateOf(false) }
-    val pairing by app.pairing.flow.collectAsState()
     var showA11yGuide by remember { mutableStateOf(false) }
     val perms = rememberPermissions()
 
@@ -136,6 +134,11 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
         perms.refresh()
     }
     fun start() {
+        val acc = app.account.value
+        if (!acc.enrolled || !acc.ready || !acc.loggedIn) {
+            scope.launch { snackbar.showSnackbar(ctx.getString(R.string.share_not_registered)) }
+            return
+        }
         HostState.update { it.copy(stoppedReason = null) }
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= 33 && !perms.notifications) add(Manifest.permission.POST_NOTIFICATIONS)
@@ -147,8 +150,9 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
     SharePage(modifier, running = st.running, onStop = {
         if (st.viewers.isEmpty()) HostService.stop(ctx) else confirmStop = true
     }) {
-        if (settings.relays.isNotEmpty()) {
-            Text("${stringResource(R.string.server_primary)} · ${settings.server}", Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+        val plane = account.controlPlaneName.ifBlank { account.controlUrl }
+        if (plane.isNotBlank()) {
+            Text("${stringResource(R.string.account_section)} · $plane", Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (!st.running) {
@@ -183,48 +187,58 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                         Spacer(Modifier.height(12.dp))
                         Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                     }
+                    if (!account.enrolled || !account.ready || !account.loggedIn) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            stringResource(R.string.share_not_registered),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Brand.warn,
+                        )
+                    }
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = { start() }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                    Button(
+                        onClick = { start() },
+                        enabled = account.ready && account.loggedIn,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                    ) {
                         Text(stringResource(R.string.share_start), style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center)
                     }
                 }
             }
         } else {
-            SharingCard(
-                code = st.code,
-                server = st.server,
-                onNewCode = { confirmNewCode = true },
-                onCopy = {
-                    st.code?.let { app.clipboard.write(Code.format(it)) }
-                    scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
-                },
-                onShare = {
-                    st.code?.let { c ->
-                        // 配对码也一起发：对方第一次连接时要用（之后只要控制码）
-                        val p = pairing?.takeIf { !it.locked }?.code
-                        val text = if (p != null) {
-                            ctx.getString(R.string.share_codes_message, Code.format(c), Code.format(p))
-                        } else {
-                            ctx.getString(R.string.share_code_message, Code.format(c))
-                        }
-                        ctx.startActivity(
-                            Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null),
+            // v11：没有控制码/配对码，设备身份是控制面签发的设备 ID；连接由控制面策略授权
+            Card(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        account.displayName.ifBlank { app.settings.deviceName() },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        account.deviceId,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(serverColor(st.server)))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (st.server == ServerState.Connected) stringResource(R.string.share_ready) else Messages.server(ctx, st.server),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                            textAlign = TextAlign.Center,
                         )
                     }
-                },
-            )
-
-            PairingCard(
-                code = pairing?.code,
-                locked = pairing?.locked == true,
-                paired = pairing?.paired?.size ?: 0,
-                onCopy = {
-                    pairing?.code?.let { app.clipboard.write(Code.format(it)) }
-                    scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
-                },
-                onNewCode = { HostService.newPairingCode() },
-                onForget = { confirmForget = true },
-            )
+                }
+            }
 
             SectionTitle(stringResource(R.string.share_viewers))
             Card(
@@ -345,18 +359,6 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
             },
         )
     }
-    if (confirmNewCode) {
-        ConfirmDialog(
-            title = stringResource(R.string.share_new_code_title),
-            text = stringResource(R.string.share_new_code_text),
-            confirm = stringResource(R.string.share_new_code),
-            onDismiss = { confirmNewCode = false },
-            onConfirm = {
-                confirmNewCode = false
-                HostService.newCode()
-            },
-        )
-    }
     if (confirmKick) {
         ConfirmDialog(
             title = stringResource(R.string.share_kick_all),
@@ -370,16 +372,22 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
             },
         )
     }
-    if (confirmForget) {
-        ConfirmDialog(
-            title = stringResource(R.string.share_forget_paired_title),
-            text = stringResource(R.string.share_forget_paired_text),
-            confirm = stringResource(R.string.forget),
-            destructive = true,
-            onDismiss = { confirmForget = false },
-            onConfirm = {
-                confirmForget = false
-                app.forgetPaired()
+    st.consent?.let { req ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(stringResource(R.string.host_consent_title)) },
+            text = {
+                Text(stringResource(R.string.host_consent_text, req.name.ifBlank { stringResource(R.string.unknown_device) }, req.ip))
+            },
+            confirmButton = {
+                TextButton(onClick = { HostService.answerConsent(req.sessionId, true) }) {
+                    Text(stringResource(R.string.host_consent_accept))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { HostService.answerConsent(req.sessionId, false) }) {
+                    Text(stringResource(R.string.host_consent_deny), color = MaterialTheme.colorScheme.error)
+                }
             },
         )
     }

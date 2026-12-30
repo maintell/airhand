@@ -22,6 +22,7 @@ import app.airhand.android.core.ExtensionResolution
 import app.airhand.android.core.Native
 import app.airhand.android.core.Updater
 import app.airhand.android.data.AppLanguage
+import app.airhand.android.data.DeviceAccountStore
 import app.airhand.android.data.DeviceStore
 import app.airhand.android.data.GameStore
 import app.airhand.android.data.HostCodeStore
@@ -31,18 +32,28 @@ import app.airhand.android.data.SettingsStore
 import app.airhand.android.data.ShortcutStore
 import app.airhand.android.data.primaryRelay
 import app.airhand.android.data.relay
+import app.airhand.android.data.V11_SERVER
 import app.airhand.android.data.selectedRelay
 import app.airhand.android.host.HostService
 import app.airhand.android.host.HostState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class AirhandApp : Application() {
     lateinit var settings: SettingsStore
         private set
     lateinit var devices: DeviceStore
         private set
+    /** v11 控制面设备身份与账号（注册/登录/令牌/目标设备缓存） */
+    lateinit var account: DeviceAccountStore
+        private set
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     lateinit var hostCodes: HostCodeStore
         private set
     lateinit var pairing: PairingStore
@@ -87,6 +98,8 @@ class AirhandApp : Application() {
         restoreLanguage()
         val primary = settings.value.primaryRelay.server
         devices = DeviceStore(this, primary)
+        account = DeviceAccountStore(this)
+        devices.syncV11(account.value.targets)
         hostCodes = HostCodeStore(this)
         pairing = PairingStore(this)
         games = GameStore(this, primary)
@@ -94,6 +107,12 @@ class AirhandApp : Application() {
         controller = selectedController()
         clipboard = Clipboard(this)
         updater = Updater(this, settings)
+        appScope.launch {
+            account.flow.collect { acc ->
+                devices.syncV11(acc.targets)
+                controller.onAccountChanged()
+            }
+        }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
@@ -195,12 +214,20 @@ class AirhandApp : Application() {
     }
 
     private fun selectedController(): ControllerClient {
-        val address = settings.value.selectedRelay.server
-        return controllers.getOrPut(address) { ControllerClient(settings, address, devices) }
+        val address = V11_SERVER
+        return controllers.getOrPut(address) { ControllerClient(settings, address, devices, account) }
     }
 
     fun serverInUse(address: String) = _session.value?.server == address || _terminals.value.any { it.server == address } ||
         controllers[address]?.pendingActions?.value?.isNotEmpty() == true
+
+    /** 在应用级作用域里跑设备账号命令：离开设置页后注册/登录轮询也会继续并把结果写回存储。 */
+    fun accountCall(cmd: JSONObject, onResult: (JSONObject) -> Unit = {}) {
+        appScope.launch {
+            val reply = account.call(cmd)
+            onResult(reply)
+        }
+    }
 
     /** 选中服务器只转移前台连接，仍有会话使用的连接由 acquire/release 保持。 */
     fun updateSettings(f: (Settings) -> Settings) {

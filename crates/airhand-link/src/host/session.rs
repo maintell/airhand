@@ -8,7 +8,7 @@
 //! ```
 //!
 //! * 会话不等控制端的确认就开始（省一个往返，编码器的初始化也和它重叠），确认了才显示它
-//!   （[`Platform::confirmed`]）；[`CONFIRM_TIMEOUT`] 等不到确认就结束（见 `airhand_proto::handshake` 的"确认"）；
+//!   （[`Platform::confirmed`]）；[`CONFIRM_TIMEOUT`] 等不到确认就结束（见 `airhand_proto::intro` 的"确认"）；
 //! * 一直回应 Ping，[`PEER_TIMEOUT`] 收不到控制端的任何消息算失联。Ping 和画面确认（控制数据报）在读任务里
 //!   就处理了（确认交给 [`Platform::acks`]），不等这里：这里可能正等着平台重建编码管线（见 [`super::HostStreams`]）；
 //! * 本机用户断开所有控制端（[`Incoming::kick`]）时发 [`HostMsg::Bye`]，然后结束；
@@ -26,7 +26,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use airhand_proto::handshake::{DeviceAction, SessionMode};
+use airhand_proto::intro::{DeviceAction, SessionMode};
 use airhand_proto::session::{
     ByeReason, DeviceActionStatus, HostMsg, InputEvent, QualitySettings, StreamView,
 };
@@ -36,10 +36,18 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use super::permit::PermitState;
 use super::queue::Outbox;
 use super::streams::{Admitted, ControllerReceiver, HostStreams, Writer};
 use super::terminal::{SessionTerms, TermHost};
 use airhand_proto::terminal::TermRequest;
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// 画面确认交给谁（[`Platform::acks`]）：桌面版是每一路画面的 [`crate::flow::Flow`]（[`Flows`]），Android 是画面分发。
 /// 在读任务里调用：要快，不能等什么。`stream` 是第几路画面（见 `airhand_proto::session` 的"多屏"），
@@ -130,7 +138,7 @@ use super::{Admission, Gate, Incoming};
 
 /// 控制端每秒都会发 Ping，这么久没有任何消息说明对方已失联
 pub const PEER_TIMEOUT: Duration = Duration::from_secs(30);
-/// 这么久等不到控制端的确认（见 `airhand_proto::handshake` 的"确认"）就结束会话
+/// 这么久等不到控制端的确认（见 `airhand_proto::intro` 的"确认"）就结束会话
 pub const CONFIRM_TIMEOUT: Duration = crate::secure::STEP_TIMEOUT;
 /// 多久检查一次是不是失联了
 const WATCHDOG: Duration = Duration::from_secs(5);
@@ -185,11 +193,22 @@ pub enum Request {
     Extend(bool),
     /// 切换独立扩展屏方向（true 横屏，false 竖屏）
     OrientExtension(bool),
-    PositionExtension(airhand_proto::handshake::ExtensionPosition),
+    PositionExtension(airhand_proto::intro::ExtensionPosition),
     VirtualDisplay(airhand_proto::session::VirtualDisplaySettings),
     VirtualLayout(Vec<airhand_proto::session::VirtualMonitor>),
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
+    /// Agent 工具许可申请（会话向控制面申请并校验 PermitToken，不走平台）
+    ToolPermit {
+        req_id: u32,
+        tool: String,
+        scope: u32,
+        args_digest: [u8; 32],
+    },
+    /// Agent 工具结束：释放该 scope 的活动许可
+    ToolRelease {
+        scope: u32,
+    },
 }
 
 impl Request {
@@ -253,7 +272,7 @@ pub trait Platform: Send {
     /// 平台自己的事（定时检查、别处来的广播……），见 [`Platform::next_event`]
     type Event: Send;
 
-    /// 控制端确认了握手（见 `airhand_proto::handshake` 的"确认"）：是真的在连，这时才在托盘、列表里显示它、
+    /// 控制端确认了握手（见 `airhand_proto::intro` 的"确认"）：是真的在连，这时才在托盘、列表里显示它、
     /// 提醒本机用户。会话这时已经开始了（[`Platform::start`] 在确认之前：重放的握手消息看不到画面，
     /// 只是让本机白编码一会儿）
     fn confirmed(&mut self) {}
@@ -403,6 +422,10 @@ where
     A: Future<Output = DeviceActionStatus> + Send,
 {
     let session_id = inc.session_id;
+    let permit_broker = inc.permit.clone();
+    let grant_public_key = inc.grant_public_key;
+    let target_device_id = inc.target_device_id;
+    let grant_scopes = inc.grant_scopes;
     let mut kick = inc.kick.clone();
     let (mut io, mut admitted) = match HostStreams::open(&inc, video_queue, audio_queue, gate).await
     {
@@ -425,7 +448,8 @@ where
             () = tokio::time::sleep(CONFIRM_TIMEOUT) => bail!("unconfirmed device action"),
             confirmed = io.incoming.confirmation() => {
                 confirmed?;
-                if kick.has_changed().unwrap_or(true) || !gate.is_known(&admitted.key) {
+                // v11 授权由控制面签发的 GrantTicket 决定（admission=Known），本机只检查踢人与本机只读策略
+                if kick.has_changed().unwrap_or(true) {
                     HostMsg::Bye(ByeReason::Kicked)
                 } else if *policy.borrow() {
                     HostMsg::DeviceAction(DeviceActionStatus::Unavailable)
@@ -462,6 +486,16 @@ where
         .then(|| platform.terminals())
         .flatten()
         .map(|host| host.session(admitted.key, session_id, out.clone()));
+    let mut permits = PermitState::new(
+        permit_broker.clone(),
+        session_id,
+        target_device_id,
+        grant_public_key,
+        grant_scopes,
+    );
+    if let Some(audit) = inc.audit.clone() {
+        permits.attach_audit(inc.controller_user_id, inc.grant_id, audit, permit_broker.sender());
+    }
     let result = drive(
         session_id,
         &admitted,
@@ -474,6 +508,7 @@ where
         &mut io.writer,
         &mut terms,
         &|| started.notify_one(),
+        &mut permits,
     )
     .await;
     // 先停掉还拿着发送端的东西，写任务才能把排着的（例如 Bye）发完
@@ -498,6 +533,7 @@ async fn drive<P: Platform>(
     writer: &mut Writer,
     terms: &mut Option<SessionTerms>,
     started: &(dyn Fn() + Sync),
+    permits: &mut PermitState,
 ) -> Result<()> {
     // 本机用户可能在端到端握手期间已经点了断开，不能先开始采集再处理这个通知。
     if kick.has_changed().unwrap_or(false) {
@@ -579,16 +615,36 @@ async fn drive<P: Platform>(
                 bail!("the controller didn't confirm the handshake");
             }
             req = incoming.recv(), if confirmed => {
+                let Some(req) = req else { return Ok(()) };
                 match req {
-                    None => return Ok(()),
-                    Some(Request::ViewOnly(on)) => requested = desktop.then_some(on),
-                    Some(req) if (view_only || *policy.borrow()) && !req.allowed_for_viewer() => {}
-                    // 终端不到平台（见 super::terminal）
-                    Some(Request::Terminal(r)) => match terms {
-                        Some(t) => t.handle(r).await,
-                        None => super::terminal::unavailable(out, &r),
-                    },
-                    Some(req) => platform.request(req).await?,
+                    Request::ToolPermit { req_id, tool, scope, args_digest } => {
+                        let now = now_unix_ms();
+                        let result = permits.authorize_tool(&tool, scope, args_digest, now).await;
+                        permits.record_audit(&tool, scope, args_digest, &result, now);
+                        let (ok, error) = match result {
+                            Ok(_) => (true, None),
+                            Err(e) => (false, Some(e)),
+                        };
+                        out.send(&HostMsg::ToolResult { req_id, ok, error })?;
+                    }
+                    Request::ToolRelease { scope } => permits.release_scope(scope),
+                    Request::ViewOnly(on) => requested = desktop.then_some(on),
+                    req if (view_only || *policy.borrow()) && !req.allowed_for_viewer() => {}
+                    req => {
+                        if permits.allows(&req, now_unix_ms()) {
+                            // 终端不到平台（见 super::terminal）
+                            match req {
+                                Request::Terminal(r) => match terms {
+                                    Some(t) => t.handle(r).await,
+                                    None => super::terminal::unavailable(out, &r),
+                                },
+                                req => platform.request(req).await?,
+                            }
+                        } else if let Request::Terminal(r) = &req {
+                            // Agent 会话缺少对应 scope 的有效 PermitToken：拒绝终端请求
+                            super::terminal::unavailable(out, r);
+                        }
+                    }
                 }
             }
             changed = kick.changed(), if kickable => {
@@ -762,6 +818,14 @@ mod tests {
         let task = tokio::spawn(async move {
             let _bulk = _bulk;
             let mut writer = Writer(OwnedTask(tokio::spawn(std::future::pending())));
+            let (permit_tx, _permit_rx) = mpsc::channel(16);
+            let mut permits = PermitState::new(
+                Arc::new(super::super::permit::PermitBroker::new(permit_tx)),
+                7,
+                [0u8; 16],
+                [0u8; 32],
+                0,
+            );
             drive(
                 7,
                 &intro,
@@ -774,6 +838,7 @@ mod tests {
                 &mut writer,
                 &mut None,
                 &|| {},
+                &mut permits,
             )
             .await
         });
@@ -789,6 +854,216 @@ mod tests {
             control,
             task,
         }
+    }
+
+    fn with_permits(
+        intro: Admitted,
+        grant_scopes: u64,
+        pubkey: [u8; 32],
+        signer: Option<ring::signature::Ed25519KeyPair>,
+    ) -> Harness {
+        let log = Log::default();
+        let (to_host, control_in) = mpsc::channel(16);
+        let (events_tx, events) = mpsc::channel(16);
+        let (kick, mut kick_rx) = watch::channel(ByeReason::Kicked);
+        let (policy, policy_rx) = watch::channel(false);
+        let (confirm_tx, confirm_rx) = oneshot::channel();
+        let (out, control, _bulk) = queue::channel();
+        let pongs = Arc::new(Mutex::new(Vec::new()));
+        let p = pongs.clone();
+        let express = Express::new(move |t| p.lock().unwrap().push(t));
+        let mut incoming =
+            ControllerReceiver::new(control_in, mpsc::channel(1).1, confirm_rx, express.clone());
+        let mut platform = Fake {
+            log: log.clone(),
+            events,
+        };
+        let (permit_tx, mut permit_rx) = mpsc::channel::<airhand_proto::signal::ClientMsg>(16);
+        let broker = Arc::new(super::super::permit::PermitBroker::new(permit_tx));
+        let responder = broker.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = permit_rx.recv().await {
+                let airhand_proto::signal::ClientMsg::PermitRequest {
+                    req_id,
+                    session_id,
+                    tool,
+                    scope,
+                    args_digest,
+                } = msg
+                else {
+                    continue;
+                };
+                let Some(kp) = &signer else {
+                    responder.resolve(req_id, None, Some("Forbidden".into()));
+                    continue;
+                };
+                let now = now_unix_ms();
+                let mut permit_id = [0u8; 16];
+                permit_id[..4].copy_from_slice(&req_id.to_le_bytes());
+                permit_id[4] = 42;
+                let claims = airhand_proto::access::PermitClaims {
+                    version: 1,
+                    permit_id,
+                    tenant_id: [1u8; 16],
+                    session_id,
+                    target_device_id: [0u8; 16],
+                    tool,
+                    scope,
+                    args_digest,
+                    issued_at_ms: now,
+                    expires_at_ms: now + 120_000,
+                    issuer_kid: "k1".into(),
+                };
+                let bytes = airhand_proto::minicbor::to_vec(&claims).unwrap();
+                use ring::signature::KeyPair as _;
+                let sig: [u8; 64] = kp.sign(&bytes).as_ref().try_into().unwrap();
+                let token = airhand_proto::access::PermitToken::from_claims(claims, sig);
+                responder.resolve(
+                    req_id,
+                    Some(airhand_proto::minicbor::to_vec(&token).unwrap()),
+                    None,
+                );
+            }
+        });
+        let task = tokio::spawn(async move {
+            let _bulk = _bulk;
+            let mut writer = Writer(OwnedTask(tokio::spawn(std::future::pending())));
+            let mut permits = PermitState::new(broker, 7, [0u8; 16], pubkey, grant_scopes);
+            drive(
+                7,
+                &intro,
+                &mut platform,
+                &out,
+                &mut incoming,
+                policy_rx,
+                None,
+                &mut kick_rx,
+                &mut writer,
+                &mut None,
+                &|| {},
+                &mut permits,
+            )
+            .await
+        });
+        Harness {
+            log,
+            to_host,
+            express,
+            pongs,
+            confirm: Some(confirm_tx),
+            events: events_tx,
+            kick,
+            policy,
+            control,
+            task,
+        }
+    }
+
+    fn test_keypair() -> (ring::signature::Ed25519KeyPair, [u8; 32]) {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        use ring::signature::KeyPair as _;
+        let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (kp, pubkey)
+    }
+
+    async fn wait_host_msg(h: &mut Harness, pred: impl Fn(&HostMsg) -> bool) -> HostMsg {
+        for _ in 0..100 {
+            let msgs = h.received().await;
+            if let Some(m) = msgs.into_iter().find(|m| pred(m)) {
+                return m;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("expected host message not received");
+    }
+
+    #[tokio::test]
+    async fn agent_session_enforces_permit_for_input_and_terminal() {
+        use crate::host::permit::{agent_scope_mask, scope_index};
+        use airhand_proto::terminal::{TermRequest, TermSize};
+        let (kp, pubkey) = test_keypair();
+        let mut h = with_permits(admitted(Admission::Known), agent_scope_mask(), pubkey, Some(kp));
+        h.confirm();
+        h.settle().await;
+        h.log.take(); // Confirmed
+
+        // 无许可：输入被丢弃，终端请求收到 Unavailable
+        h.send(ControllerMsg::Input { t: 0, events: click() }).await;
+        h.send(ControllerMsg::Terminal(Some(TermRequest::Open {
+            id: 1,
+            size: TermSize { cols: 80, rows: 24 },
+            resume: None,
+        })))
+        .await;
+        h.settle().await;
+        assert!(h.log.take().is_empty(), "unpermitted requests must not reach platform");
+        let msgs = h.received().await;
+        let denied = msgs.iter().any(|m| {
+            matches!(
+                m,
+                HostMsg::Terminal(Some(airhand_proto::terminal::TermEvent::Failed {
+                    id: 1,
+                    error: airhand_proto::terminal::TermError::Unavailable,
+                    ..
+                }))
+            )
+        });
+        assert!(denied, "{msgs:?}");
+
+        // 申请 input 许可：被控端向控制面申请并校验通过后返回 ok
+        let digest = [3u8; 32];
+        h.send(ControllerMsg::ToolPermit {
+            req_id: 1,
+            tool: "airhand_mouse_click".into(),
+            scope: scope_index("agent.input").unwrap(),
+            args_digest: digest,
+        })
+        .await;
+        let res = wait_host_msg(&mut h, |m| matches!(m, HostMsg::ToolResult { req_id: 1, .. })).await;
+        assert!(matches!(res, HostMsg::ToolResult { ok: true, .. }), "{res:?}");
+        h.send(ControllerMsg::Input { t: 0, events: click() }).await;
+        h.settle().await;
+        assert!(h.log.take().iter().any(|c| matches!(c, Call::Request(Request::Input(_)))));
+
+        // 释放后再次拒绝
+        h.send(ControllerMsg::ToolRelease { scope: scope_index("agent.input").unwrap() }).await;
+        h.send(ControllerMsg::Input { t: 0, events: click() }).await;
+        h.settle().await;
+        assert!(h.log.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_session_rejects_denied_or_invalid_permit() {
+        use crate::host::permit::{agent_scope_mask, scope_index};
+        // 控制面拒绝
+        let mut h = with_permits(admitted(Admission::Known), agent_scope_mask(), [0u8; 32], None);
+        h.confirm();
+        h.send(ControllerMsg::ToolPermit {
+            req_id: 1,
+            tool: "airhand_exec".into(),
+            scope: scope_index("agent.exec").unwrap(),
+            args_digest: [1u8; 32],
+        })
+        .await;
+        let res = wait_host_msg(&mut h, |m| matches!(m, HostMsg::ToolResult { req_id: 1, .. })).await;
+        assert!(matches!(res, HostMsg::ToolResult { ok: false, error: Some(_), .. }), "{res:?}");
+
+        // 签名公钥不匹配（伪造 token）
+        let (kp, _real) = test_keypair();
+        let other = [9u8; 32];
+        let mut h = with_permits(admitted(Admission::Known), agent_scope_mask(), other, Some(kp));
+        h.confirm();
+        h.send(ControllerMsg::ToolPermit {
+            req_id: 2,
+            tool: "airhand_exec".into(),
+            scope: scope_index("agent.exec").unwrap(),
+            args_digest: [2u8; 32],
+        })
+        .await;
+        let res = wait_host_msg(&mut h, |m| matches!(m, HostMsg::ToolResult { req_id: 2, .. })).await;
+        assert!(matches!(res, HostMsg::ToolResult { ok: false, error: Some(_), .. }), "{res:?}");
     }
 
     impl Harness {
@@ -854,9 +1129,9 @@ mod tests {
     async fn device_action_runs_once_only_after_confirmation_and_never_starts_a_desktop() {
         use crate::controller::{FromHost, establish};
         use crate::lanes::{Router, open_lane};
-        use crate::secure::{Identity, InitiatorParams, controller_intro, initiate};
+        use crate::secure::{Identity, controller_intro, initiator_from_grant};
         use airhand_proto::SessionLane;
-        use airhand_proto::handshake::PublicKey;
+        use airhand_proto::intro::PublicKey;
 
         struct Paired(Identity, PublicKey);
         impl Gate for Paired {
@@ -873,14 +1148,12 @@ mod tests {
         let mut intro =
             controller_intro("phone", "Android", Default::default(), false, vec![], false);
         intro.mode = SessionMode::DeviceAction(DeviceAction::Shutdown);
-        let (initiator, init) = initiate(InitiatorParams {
-            code: 123456,
-            me: &me,
-            host_key: Some(*gate.0.public()),
-            pairing: None,
-            intro: &intro,
-        })
-        .unwrap();
+        let target_device_id = [9u8; 16];
+        let controller_device_id = [3u8; 16];
+        let grant_id = [7u8; 16];
+        let initiator = initiator_from_grant(intro, &target_device_id, &grant_id);
+        let (peer_key, safety) =
+            crate::secure::peer_identity(airhand_proto::Role::Controller, &controller_device_id, &grant_id);
         let (client, host) = crate::tests::quic_pair().await;
         let (client_router, _c) = Router::start(&client);
         let (router, _h) = Router::start(&host);
@@ -889,15 +1162,24 @@ mod tests {
             conn: host.clone(),
             router: router.clone(),
             session_id,
-            init: init.clone(),
-            code: 123456,
             peer: airhand_proto::signal::Peer {
                 name: "phone".into(),
+                device_id: controller_device_id,
                 ip: "127.0.0.1".parse().unwrap(),
             },
+            peer_key,
+            safety: safety.clone(),
+            grant_id,
+            controller_device_id,
             kick: kick.subscribe(),
             direct: None,
             file_limit: None,
+            permit: Arc::new(super::super::permit::PermitBroker::new(mpsc::channel(1).0)),
+            grant_public_key: [0u8; 32],
+            grant_scopes: 0,
+            target_device_id,
+            controller_user_id: [0u8; 16],
+            audit: None,
         };
         let mut calls = Vec::new();
         let mut handle = |_: &Admitted, action| {
@@ -920,9 +1202,12 @@ mod tests {
         );
         result.unwrap();
 
-        // 重放相同的握手首包，但拿不出本次的确认。不得再次执行。
+        // 伪造的首帧不是有效的 ControllerIntro：不得再次执行。
         let mut stream = open_lane(&client, 2, SessionLane::Control).await.unwrap();
-        stream.write_all(&framing::frame(&[0; 40])).await.unwrap();
+        stream
+            .write_all(&airhand_proto::framing::frame(&[0; 40]))
+            .await
+            .unwrap();
         assert!(
             serve(incoming(2), &gate, 1, 1, handle, desktop)
                 .await
@@ -965,7 +1250,7 @@ mod tests {
             ControllerMsg::HostMute { on: true },
             ControllerMsg::Extend { on: true },
             ControllerMsg::OrientExtension { landscape: false },
-            ControllerMsg::PositionExtension(airhand_proto::handshake::ExtensionPosition::Left),
+            ControllerMsg::PositionExtension(airhand_proto::intro::ExtensionPosition::Left),
             ControllerMsg::VirtualDisplay(Default::default()),
             ControllerMsg::VirtualLayout(vec![]),
             ControllerMsg::Mic { enabled: true },

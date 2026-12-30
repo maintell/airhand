@@ -81,6 +81,7 @@ async fn mcp_e2e_tools_roundtrip() {
         devices: vec![],
         version: crate::config::VERSION.to_string(),
         session_guard: None,
+        token_watch: None,
     };
     let server = McpServer::new(env);
 

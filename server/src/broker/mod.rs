@@ -1,59 +1,14 @@
-//! 信令与会话中转。
+//! 信令与会话中转（协议 v11）。
 //!
 //! 服务器只做三件事：
-//! 1. 为被控端分配 6 位控制码（断线重连可取回原控制码；保存了控制码的被控端一直为它保留，见 [`crate::codes`]）；
-//! 2. 控制端按控制码发起会话时通知被控端；向持有凭证的控制端推送已保存设备的在线状态；
-//! 3. 把一端开过来的通道（单向流）转给另一端，以 `Bytes` 块为单位零拷贝透传；会话的数据报（声音、探测，见
-//!    `airhand_proto::datagram`）按开头的会话 ID 在两端之间原样转发（见 [`relay`]）。
+//! 1. 接入：校验设备 mTLS 证书/信任状态、`ClientHello` 与角色首条消息（`Register` / `Authenticate`）；
+//! 2. 授权与会话：控制端 `Connect` 时调用控制面 `/internal/v1/authorize/session`，把 `GrantTicket`
+//!    转给两端；被控端 `IncomingDecision` 接受后向两端发 `SessionReady`；
+//! 3. 转发：两端的通道（单向流）与数据报按会话 ID 在两端之间原样转发（见 [`relay`]）。
 //!
-//! 中转只读会话 ID 和通道编号，据此设置优先级、限制并发；不解析端到端密文或握手。任一端的控制通道结束时关闭会话。
-//! 文件流另外受 [`Config::file_limit`] 约束，服务器在 Hello 中告知客户端。
-//!
-//! 信令版本必须一致，见 `airhand_proto::signal`。
-//!
-//! 防暴力猜码：控制码不存在算一次猜错（[`FAIL_LIMIT`]），并且晚 400 ms 回答。控制码存在、但被控端还没准备好
-//! （正在注册、正在断开）时回答得一模一样（也算猜错、也晚回答），不能靠回答的快慢看出控制码存在。
-//! 之前连上过的控制端带着重连凭证重连（见 `airhand_proto::signal` 模块说明的"重连凭证"）：凭证证明它本来就知道这个
-//! 控制码，这些请求不算猜错、不受猜码限速的影响，被控端不在线时服务器记下它们（[`Waiter`]），被控端重新上线时通知它们重连。
-//!
-//! 控制码对了的请求也限速：每批准一个，被控端就要开一个会话（做一次端到端握手，带着配对码的还要占一次配对名额），
-//! 并且占着它的一个会话槽位——控制端一直不开控制通道的话，占到超时（[`relay`]）为止。不限速的话，知道控制码的人
-//! 反复发起连接，就能一直占满它的会话槽位。所以同一个来源（[`limiter_key`]）一分钟内向同一台被控端发起的会话
-//! 最多 [`Config::connects_per_minute`] 个，再多回答 `RateLimited`。带凭证的请求也算：凭证只说明它不是在猜码。
-//! 只数批准了的请求，被限速的来源本来就连上过这个控制码，这个回答不透露控制码存不存在。
-//!
-//! 注册不能用来探测控制码：取回控制码要出示密钥，密钥由服务器签名（[`Broker::issue_secret`]），
-//! 控制码空闲时也只认服务器为**这个控制码**签发过的密钥，对不上就分配一个新的——回答和控制码有没有人用无关。
-//! 新分配的控制码按来源限量（[`Config::new_codes_per_ip`]），防止批量占用控制码。
-//!
-//! 资源：每个来源同时最多 [`Config::max_conns_per_ip`] 条连接；QUIC 的流控窗口按"转发"来定（见 `main.rs`），
-//! 不读数据的一方最多让服务器替它缓存几 MiB，而不是几百 MiB。
-//!
-//! # 分成几块
-//!
-//! * [`registry`]（控制码登记）：被控端注册、取回控制码、换密钥、放弃控制码；控制端按控制码发起会话、等被控端上线；
-//! * [`presence`]：按控制端连接订阅已保存设备的在线状态，与等重连的会话分开；
-//! * [`relay`]（会话中转）：一端的通道转给另一端，数据报按会话 ID 转发；
-//! * [`limits`]（限速）：每个来源的连接数、猜错控制码的次数、新分配的控制码、向同一台被控端发起的会话，
-//!   每台被控端的会话数；
-//! * [`tokens`]（凭证）：控制码的密钥、重连凭证（服务器签名、常数时间比较）。
-//!
-//! 这里（`mod.rs`）是一条连接的入口：版本握手，然后按角色交给 [`registry`]。
-//!
-//! # 锁
-//!
-//! 状态都在 [`Broker`] 的几把同步锁里，拿着锁从不 `await`。同时拿几把的时候按 [`lock::Rank`] 的顺序：
-//!
-//! ```text
-//! hosts → reserved → sessions → bindings → waiters → watchers → failures → connects → new_codes → conns
-//! ```
-//!
-//! 实际会同时拿的：`register` 拿着 hosts、reserved、bindings 去数 new_codes；`connect` 拿着 hosts 去拿 failures、
-//! connects、sessions、waiters（拿着 hosts 才不会错过同时发生的上线）；`announce` 拿着 hosts 去拿 waiters；
-//! 清理绑定表时拿着 hosts 去拿 bindings。订阅和状态变化都拿着 hosts 去拿 watchers。调试构建（包括测试）里每次加锁都会检查这个顺序
-//! （见 [`lock`]），按相反的顺序拿会直接 panic，而不是偶尔死锁。
+//! 不再有 6 位控制码、配对码、重连凭证或应用层 Noise 握手。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,77 +16,111 @@ use std::time::{Duration, Instant};
 
 use airhand_link::wire::{read_frame, write_msg};
 use airhand_proto::framing;
-use airhand_proto::signal::{ClientHello, DevicePresence, ServerHello, ServerMsg};
+use airhand_proto::intro::MAX_MSG;
+use airhand_proto::signal::{
+    ClientHello, ConnectError, DevicePresence, ServerHello, ServerMsg,
+};
 use airhand_proto::{MAX_SIGNAL_MSG, Role, SIGNAL_VERSION};
 use anyhow::{Context, Result, bail};
 use quinn::{SendStream, VarInt};
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::codes::{Barrier, Bindings};
+use crate::control::{ControlClient, TrustBundle, format_uuid, now_ms, rfc3339};
 
+mod audit;
+mod controller;
+mod events;
+mod host;
 mod limits;
 mod lock;
 mod presence;
-mod registry;
 mod relay;
 #[cfg(test)]
 mod tests;
-mod tokens;
 
 use limits::{Limiter, limiter_key};
 use lock::{Rank, Ranked};
-use registry::{HostConn, HostEntry, Reserved, Waiter};
 use relay::Session;
 
 /// 握手、等第一条消息、等会话头最多等这么久
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 信任包过期时间（超过后中继拒绝新建连接，已建立会话继续）
+pub(super) const TRUST_MAX_AGE: Duration = Duration::from_secs(300);
 
-/// 绑定变化等待落盘的最长时间（超过了记日志，按内存里的状态继续）
-const PERSIST_WAIT: Duration = Duration::from_secs(6);
-
-/// 关闭连接的原因（QUIC 的应用错误码）
-mod close {
+/// 关闭连接的原因（QUIC 的应用错误码，见协议 v11 设计文档 6.4）
+pub(super) mod close {
     pub const REPLACED: u32 = 2;
     pub const SIGNAL: u32 = 3;
-    pub const REGISTER_REFUSED: u32 = 4;
     pub const TOO_MANY_CONNECTIONS: u32 = 5;
+    pub const UNAUTHORIZED: u32 = 6;
+    pub const FORBIDDEN: u32 = 7;
+    pub const VERSION: u32 = 8;
+    pub const RATE_LIMITED: u32 = 9;
 }
 
 pub struct Config {
     pub max_sessions_per_host: usize,
-    /// 固定控制码的绑定表文件，`None` 表示只在内存里
-    pub db: Option<std::path::PathBuf>,
-    /// 同一个来源（[`limiter_key`]）最多同时有这么多条连接。网页控制台每个标签页一条，
-    /// 一个公司的出口 IP 后面可能有很多台被控端，所以默认值比较宽
     pub max_conns_per_ip: usize,
-    /// 同一个来源（[`limits::registration_key`]）10 分钟内最多分配这么多个**新**控制码（取回自己原来的控制码不算）
-    pub new_codes_per_ip: usize,
-    /// 同一个来源（[`limiter_key`]）一分钟内最多向同一台被控端发起这么多个会话（见模块说明）。
-    /// 不应该比 `max_sessions_per_host` 小：不然同一个出口 IP 后面的人坐不满一台被控端
+    /// 同一来源（IP）一分钟内向同一台被控端发起会话的上限
     pub connects_per_minute: usize,
-    /// 一次粘贴（剪贴板里的一个文件公告）经中转最多传这么多字节的内容（`None`：不限；`Some(0)`：中转不传文件，
-    /// 只能走直连）。在版本握手里告诉客户端（`ServerHello::file_limit`）；服务器按单条文件流兜底（见 [`relay`]）
+    /// 一次粘贴经中转最多传多少字节（`None` 不限；`Some(0)` 中转不传文件，只能走直连）
     pub file_limit: Option<u64>,
+    /// 本中继节点 ID（与控制面注册一致）
+    pub relay_id: String,
+    pub relay_name: String,
+    pub relay_endpoint: String,
+    /// 是否强制要求客户端提供受信任的设备证书（生产环境应为 true；单元测试可关）
+    pub require_mtls: bool,
 }
 
 impl Config {
     pub const DEFAULT_MAX_CONNS_PER_IP: usize = 128;
-    pub const DEFAULT_NEW_CODES_PER_IP: usize = 30;
-    /// 发起之后不开流的会话占着槽位到配对超时（20 多秒）：一分钟 6 个，平均占着 2 个多，
-    /// 一个来源靠它占不满默认的 4 个槽位。正常使用（输错配对码再试、断线重连）到不了这个数
     pub const DEFAULT_CONNECTS_PER_MINUTE: usize = 6;
-    /// 剪贴板里的文件经中转的上限：50 MiB（大的走直连，见 `airhand_proto::files` 的"走哪条路"）
     pub const DEFAULT_FILE_LIMIT: u64 = 50 << 20;
+}
+
+/// 信任包及上次拉取时间
+pub struct TrustState {
+    bundle: std::sync::RwLock<TrustBundle>,
+    fetched_at: std::sync::Mutex<Instant>,
+}
+
+impl TrustState {
+    pub fn new(bundle: TrustBundle) -> Self {
+        Self {
+            bundle: std::sync::RwLock::new(bundle),
+            fetched_at: std::sync::Mutex::new(Instant::now()),
+        }
+    }
+
+    pub fn get(&self) -> TrustBundle {
+        self.bundle.read().unwrap().clone()
+    }
+
+    pub fn update(&self, bundle: TrustBundle) {
+        *self.bundle.write().unwrap() = bundle;
+        *self.fetched_at.lock().unwrap() = Instant::now();
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.fetched_at.lock().unwrap().elapsed() > TRUST_MAX_AGE
+    }
+
+    /// 是否该在后台刷新信任包（在过期前刷新，避免新连接被 fail-closed 拒绝）
+    pub fn needs_refresh(&self) -> bool {
+        self.fetched_at.lock().unwrap().elapsed() > Duration::from_secs(240)
+    }
 }
 
 /// Bounded signaling output. A non-reading peer is disconnected on overflow,
 /// rather than retaining arbitrarily many replies or silently losing grants.
 #[derive(Clone)]
-struct SignalTx {
+pub(super) struct SignalTx {
     tx: mpsc::Sender<ServerMsg>,
-    /// 列表只需要最新快照。大批设备同时变动也不占用 ConnectResult / Incoming 的队列。
+    /// 列表只需要最新快照。
     presence: watch::Sender<DevicePresence>,
     conn: quinn::Connection,
 }
@@ -145,48 +134,83 @@ impl SignalTx {
     }
 }
 
+pub(super) struct ConnEntry {
+    pub device_id: [u8; 16],
+    pub tenant_id: [u8; 16],
+    pub role: Role,
+    pub conn: quinn::Connection,
+}
+
+/// 已连接的控制端信息（用于会话交付与审批事件）
+#[derive(Clone)]
+pub(super) struct CtrlDelivery {
+    pub conn_id: u64,
+    pub peer: SocketAddr,
+    pub name: String,
+    pub tenant_id: [u8; 16],
+    pub device_id: [u8; 16],
+    pub user_id: [u8; 16],
+    pub tx: SignalTx,
+}
+
+/// 等待管理员审批的连接请求
+pub(super) struct PendingApproval {
+    pub ctrl: CtrlDelivery,
+    pub req_id: u32,
+    pub session_id: u64,
+    pub target_device_id: [u8; 16],
+    pub requested_scopes: u64,
+    pub expires_at_ms: u64,
+}
+
+/// 等待管理员审批的动作许可
+pub(super) struct PendingPermit {
+    pub conn_id: u64,
+    pub tx: SignalTx,
+    pub req_id: u32,
+    pub expires_at_ms: u64,
+}
+
 pub struct Broker {
-    cfg: Config,
-    /// 给控制码密钥签名的服务器密钥（随数据库保存，见 [`Bindings::server_key`]）
-    key: [u8; 32],
-    // 锁的先后见模块说明的"锁"（按字段的顺序排）
-    /// 在线的被控端（控制码 → 登记）
-    hosts: Ranked<HashMap<u32, HostEntry>>,
-    /// 掉线后保留着的控制码
-    reserved: Ranked<HashMap<u32, Reserved>>,
-    /// 会话（会话 ID → 两端），从服务器批准到控制通道结束：转发通道和数据报用
-    sessions: Ranked<HashMap<u64, Session>>,
-    /// 固定的控制码
-    bindings: Ranked<Bindings>,
-    /// 控制码 → 等它上线的控制端
-    waiters: Ranked<HashMap<u32, Vec<Waiter>>>,
-    watchers: Ranked<presence::Watchers>,
-    /// 猜错控制码（按 [`limiter_key`]）
-    failures: Limiter,
-    /// 批准了的连接请求（按 [`limiter_key`] 和控制码）
-    connects: Limiter<(std::net::IpAddr, u32)>,
-    /// 新分配的控制码（按 [`limits::registration_key`]）
-    new_codes: Limiter,
-    /// 每个来源（[`limiter_key`]）现在有几条连接
-    conns: Ranked<HashMap<std::net::IpAddr, usize>>,
+    pub(super) cfg: Config,
+    pub(super) control: Arc<dyn ControlClient>,
+    pub(super) trust: Arc<TrustState>,
+    // 锁的先后见 lock.rs 的 Rank（按字段顺序排）
+    /// 在线的被控端（设备 ID → 登记）
+    pub(super) hosts: Ranked<HashMap<[u8; 16], host::HostEntry>>,
+    /// 会话（会话 ID → 两端）
+    pub(super) sessions: Ranked<HashMap<u64, Session>>,
+    /// 设备 ID → 等它上线的控制端
+    pub(super) waiters: Ranked<HashMap<[u8; 16], Vec<Waiter>>>,
+    pub(super) watchers: Ranked<presence::Watchers>,
+    pub(super) connections: Ranked<HashMap<u64, ConnEntry>>,
+    pub(super) pending_approvals: Ranked<HashMap<[u8; 16], PendingApproval>>,
+    pub(super) pending_permits: Ranked<HashMap<[u8; 16], PendingPermit>>,
+    /// 向同一台被控端发起会话的限速（来源 IP、控制端设备 ID、目标设备 ID）
+    pub(super) connects: Limiter<(std::net::IpAddr, [u8; 16], [u8; 16])>,
+    /// 审计批次上报限速（按连接）
+    pub(super) audit_batches: Limiter<u64>,
+    /// 每个来源现在有几条连接
+    pub(super) conns: Ranked<HashMap<std::net::IpAddr, usize>>,
     next_conn: AtomicU64,
     /// 启动以来文件流一共转发了多少字节（见 [`relay`]）
-    file_bytes: Arc<AtomicU64>,
+    pub(super) file_bytes: Arc<AtomicU64>,
+}
+
+pub(super) struct Waiter {
+    pub conn_id: u64,
+    pub tx: SignalTx,
 }
 
 /// 服务器现在的状况（[`Broker::stats`]）
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
-    /// 连着服务器的被控端（包括正在注册的、正在断开的）
+    /// 连着服务器的被控端（登记成功）
     pub hosts: usize,
-    /// 会话：从服务器批准连接请求，到任何一端的控制通道结束（画面走直连的也算）
+    /// 会话：已 `SessionReady` 或等待被控端决定
     pub sessions: usize,
-    /// 其中两端的控制通道还没都到的（正在建立，一直建立不起来的 20 秒后清掉）
+    /// 其中等待被控端接受的
     pub starting: usize,
-    /// 固定的控制码：绑定给了保存控制码的被控端，不管它在不在线（见 [`crate::codes`]）
-    pub fixed: usize,
-    /// 作废了的控制码（被控端更换了控制码，见 [`crate::codes`]）
-    pub retired: usize,
 }
 
 async fn writer_loop(
@@ -208,78 +232,58 @@ async fn writer_loop(
     }
 }
 
+pub(super) fn observed(conn: &quinn::Connection) -> SocketAddr {
+    let a = conn.remote_address();
+    SocketAddr::new(a.ip().to_canonical(), a.port())
+}
+
 impl Broker {
-    pub fn new(cfg: Config) -> Result<Arc<Self>> {
-        let bindings = Bindings::open(cfg.db.as_deref())?;
-        Ok(Arc::new(Self {
+    pub fn new(
+        cfg: Config,
+        control: Arc<dyn ControlClient>,
+        trust: Arc<TrustState>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             cfg,
-            key: bindings.server_key(),
+            control,
+            trust,
             hosts: Ranked::default_with(Rank::Hosts),
-            reserved: Ranked::default_with(Rank::Reserved),
             sessions: Ranked::default_with(Rank::Sessions),
-            bindings: Ranked::new(Rank::Bindings, bindings),
             waiters: Ranked::default_with(Rank::Waiters),
             watchers: Ranked::default_with(Rank::Watchers),
-            failures: Limiter::new(Rank::Failures, limits::FAIL_WINDOW),
+            connections: Ranked::default_with(Rank::Connections),
+            pending_approvals: Ranked::default_with(Rank::Approvals),
+            pending_permits: Ranked::default_with(Rank::Permits),
             connects: Limiter::new(Rank::Connects, limits::CONNECT_WINDOW),
-            new_codes: Limiter::new(Rank::NewCodes, limits::NEW_CODE_WINDOW),
+            audit_batches: Limiter::new(Rank::Audit, limits::AUDIT_WINDOW),
             conns: Ranked::default_with(Rank::Conns),
             next_conn: AtomicU64::new(1),
             file_bytes: Arc::default(),
-        }))
+        })
     }
 
     /// 周期性清理过期数据。
     pub async fn janitor(self: Arc<Self>) {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
-        let mut next_expiry = Instant::now();
         loop {
             tick.tick().await;
             let now = Instant::now();
-            self.expire_reserved(now);
-            self.expire_sessions(now);
-            self.failures.cleanup();
+            let now_ms = now_ms();
+            self.expire_sessions(now, now_ms);
+            self.expire_approvals(now_ms);
             self.connects.cleanup();
-            self.new_codes.cleanup();
-            if now >= next_expiry {
-                self.expire_bindings();
-                next_expiry = now + Duration::from_secs(3600);
-            }
+            self.audit_batches.cleanup();
         }
-    }
-
-    /// 等绑定表落盘（在任何 broker 锁之外等）。超时记日志，按内存里的状态继续
-    async fn persisted(&self, barrier: Barrier) {
-        if !barrier.wait(PERSIST_WAIT).await {
-            warn!(
-                "control code database: still not written after {} s, carrying on without waiting \
-                 (the change already applies, and is still being written)",
-                PERSIST_WAIT.as_secs()
-            );
-        }
-    }
-
-    /// 等到现在为止的绑定变化都落盘（退出时调用）
-    pub async fn flush_bindings(&self) {
-        let barrier = self.bindings.lock().barrier();
-        self.persisted(barrier).await;
     }
 
     /// 服务器现在的状况（定时记进日志）
     pub fn stats(&self) -> Stats {
-        // 一把一把地拿（写在一个表达式里的话，几把锁的守卫会一直活到表达式结束，同时拿着）
         let hosts = self.hosts.lock().len();
         let (sessions, starting) = self.session_counts();
-        let (fixed, retired) = {
-            let bindings = self.bindings.lock();
-            (bindings.len(), bindings.retired_len())
-        };
         Stats {
             hosts,
             sessions,
             starting,
-            fixed,
-            retired,
         }
     }
 
@@ -302,7 +306,6 @@ impl Broker {
                 return;
             }
         };
-        // 握手完成之后才算（地址已经验证过，伪造源地址占不了别人的名额）
         let Some(_slot) = self.admit(limiter_key(peer.ip())) else {
             info!(%peer, "too many connections from this network, refusing");
             conn.close(
@@ -317,11 +320,7 @@ impl Broker {
         conn.close(VarInt::from_u32(0), b"bye");
     }
 
-    async fn handle_conn(
-        self: &Arc<Self>,
-        conn: quinn::Connection,
-        peer: SocketAddr,
-    ) -> Result<()> {
+    async fn handle_conn(self: &Arc<Self>, conn: quinn::Connection, peer: SocketAddr) -> Result<()> {
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
             .await
@@ -336,37 +335,53 @@ impl Broker {
         if !got {
             bail!("peer closed the stream");
         }
-        let ClientHello {
-            version,
-            role,
-            mut name,
-            mut os,
-        } = framing::decode_known(&buf).context("the first message must be Hello")?;
-        let mut hello = ServerHello::new(self.cfg.file_limit);
-        if role == Role::Observe && version == SIGNAL_VERSION {
-            hello.observed = Some(registry::observed(&conn));
-        }
-        write_msg(&mut send, &hello).await?;
-        if role == Role::Observe {
-            // 同样经过 QUIC 握手和连接数限制。只向请求方回报自己的映射。
+        let hello: ClientHello =
+            framing::decode_known(&buf).context("the first message must be ClientHello")?;
+        let mut server_hello = ServerHello::new(self.cfg.file_limit, now_ms());
+        if hello.role == Role::Observe && hello.version == SIGNAL_VERSION {
+            server_hello.observed = Some(observed(&conn));
+            write_msg(&mut send, &server_hello).await?;
             send.finish()?;
             let _ = timeout(HANDSHAKE_TIMEOUT, send.stopped()).await;
             return Ok(());
         }
-        if version != SIGNAL_VERSION {
-            info!(%peer, version, "rejected client: signal version mismatch");
+        if hello.version != SIGNAL_VERSION {
+            info!(%peer, version = hello.version, "rejected client: signal version mismatch");
+            write_msg(&mut send, &server_hello).await?;
             send.finish()?;
-            // 等 Hello 被确认送达再关闭，不靠固定延时。
             let _ = timeout(HANDSHAKE_TIMEOUT, send.stopped()).await;
             return Ok(());
         }
-        anyhow::ensure!(role.is_known(), "unknown role {role:?}");
+        if !hello.role.is_known() || hello.role == Role::Observe {
+            send.finish()?;
+            bail!("unknown role {:?}", hello.role);
+        }
+        if let Err((code, reason)) = self.verify_client_identity(&conn, &hello) {
+            info!(%peer, reason, "client rejected");
+            conn.close(VarInt::from_u32(code), reason.as_bytes());
+            return Ok(());
+        }
+        write_msg(&mut send, &server_hello).await?;
+        let mut name = hello.name.clone();
+        let mut os = hello.os.clone();
         for field in [&mut name, &mut os] {
             if let Some((end, _)) = field.char_indices().nth(64) {
                 field.truncate(end);
             }
         }
-        info!(%peer, conn_id, ?role, %name, %os, version, "client connected");
+        let role = hello.role;
+        let tenant_id = hello.tenant_id;
+        let device_id = hello.device_id;
+        info!(
+            %peer,
+            conn_id,
+            ?role,
+            %name,
+            %os,
+            device = %format_uuid(&device_id),
+            version = hello.version,
+            "client connected"
+        );
 
         let (tx, rx) = mpsc::channel::<ServerMsg>(64);
         let (presence, snapshots) = watch::channel(DevicePresence::default());
@@ -382,34 +397,162 @@ impl Broker {
         });
         let acceptor = tokio::spawn(self.clone().accept_lanes(conn.clone(), conn_id, role));
         let datagrams = tokio::spawn(self.clone().relay_datagrams(conn.clone(), conn_id));
+        self.connections.lock().insert(
+            conn_id,
+            ConnEntry {
+                device_id,
+                tenant_id,
+                role,
+                conn: conn.clone(),
+            },
+        );
 
-        // 被控端注册到的控制码：断开时按它直接找到自己的登记，不用遍历所有被控端
-        let mut host_code = None;
         let res = match role {
             Role::Host => {
-                let host = HostConn {
-                    conn: &conn,
+                let host = host::HostCtx {
                     conn_id,
                     peer,
-                    name: &name,
-                    os: &os,
-                    tx: &tx,
+                    name: name.clone(),
+                    os: os.clone(),
+                    tenant_id,
+                    device_id,
+                    tx: tx.clone(),
+                    conn: conn.clone(),
                 };
-                self.host_loop(&host, recv, &mut buf, &mut host_code).await
+                self.host_loop(host, recv, &mut buf).await
             }
-            _ => {
-                self.controller_loop(conn_id, peer, name, tx, recv, &mut buf)
-                    .await
+            Role::Controller => {
+                self.controller_loop(
+                    conn_id, peer, name.clone(), tenant_id, device_id, tx.clone(), recv, &mut buf,
+                )
+                .await
             }
+            _ => Ok(()),
         };
 
         acceptor.abort();
         datagrams.abort();
         writer.abort();
-        if let Some(code) = host_code {
-            self.unregister(conn_id, code);
-        }
+        self.cleanup_conn(conn_id, role, device_id, peer);
         info!(%peer, conn_id, ?role, "client disconnected");
         res
+    }
+
+    fn verify_client_identity(&self, conn: &quinn::Connection, hello: &ClientHello) -> std::result::Result<(), (u32, &'static str)> {
+        let trust = self.trust.get();
+        if self.trust.is_stale() {
+            return Err((close::FORBIDDEN, "trust bundle is stale"));
+        }
+        let cert = crate::identity::peer_device_identity(conn);
+        if let Some(cid) = cert {
+            if cid.tenant_id != hello.tenant_id || cid.device_id != hello.device_id {
+                return Err((close::UNAUTHORIZED, "client identity does not match certificate"));
+            }
+            if trust.suspended_device_ids.contains(&cid.device_id)
+                || trust.revoked_device_ids.contains(&cid.device_id)
+            {
+                return Err((close::FORBIDDEN, "device is not active"));
+            }
+            let serial = crate::identity::normalize_serial(&cid.serial);
+            if trust
+                .revoked_cert_serials
+                .iter()
+                .any(|s| crate::identity::normalize_serial(s) == serial)
+            {
+                return Err((close::FORBIDDEN, "certificate revoked"));
+            }
+        } else if self.cfg.require_mtls {
+            return Err((close::UNAUTHORIZED, "client certificate required"));
+        } else {
+            if hello.tenant_id == [0; 16] || hello.device_id == [0; 16] {
+                return Err((close::UNAUTHORIZED, "missing device identity"));
+            }
+            if trust.suspended_device_ids.contains(&hello.device_id)
+                || trust.revoked_device_ids.contains(&hello.device_id)
+            {
+                return Err((close::FORBIDDEN, "device is not active"));
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_conn(&self, conn_id: u64, role: Role, device_id: [u8; 16], _peer: SocketAddr) {
+        self.watchers.lock().remove(&conn_id);
+        {
+            let mut waiters = self.waiters.lock();
+            waiters.retain(|_, list| {
+                list.retain(|w| w.conn_id != conn_id);
+                !list.is_empty()
+            });
+        }
+        self.pending_approvals
+            .lock()
+            .retain(|_, p| p.ctrl.conn_id != conn_id);
+        self.pending_permits
+            .lock()
+            .retain(|_, p| p.conn_id != conn_id);
+        self.connections.lock().remove(&conn_id);
+        let session_ids: Vec<u64> = {
+            let sessions = self.sessions.lock();
+            sessions
+                .iter()
+                .filter(|(_, s)| match role {
+                    Role::Host => s.host_conn_id == conn_id,
+                    _ => s.ctrl_conn_id == conn_id,
+                })
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        for id in session_ids {
+            self.end_session(id, airhand_proto::signal::SessionCloseReason::Transport, true);
+        }
+        if role == Role::Host {
+            let removed = {
+                let mut hosts = self.hosts.lock();
+                if hosts.get(&device_id).is_some_and(|h| h.conn_id == conn_id) {
+                    hosts.remove(&device_id)
+                } else {
+                    None
+                }
+            };
+            if removed.is_some() {
+                self.presence_changed(&device_id, false);
+                let ev = json!({
+                    "type": "device.offline",
+                    "deviceId": format_uuid(&device_id),
+                    "at": rfc3339(now_ms()),
+                });
+                let control = self.control.clone();
+                let relay_id = self.cfg.relay_id.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = control.post_events(&relay_id, vec![ev]).await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// 在线的被控端列表（用于可见性过滤）
+    pub(super) fn online_host_ids(&self) -> HashSet<[u8; 16]> {
+        self.hosts.lock().keys().copied().collect()
+    }
+
+    /// 控制面事件入口（由 main 的事件长轮询循环调用）
+    pub async fn handle_control_event(self: &Arc<Self>, event: Value) {
+        self.on_control_event(event).await;
+    }
+
+    pub(super) fn relay_post_events(&self, events: Vec<Value>) {
+        if events.is_empty() {
+            return;
+        }
+        let control = self.control.clone();
+        let relay_id = self.cfg.relay_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = control.post_events(&relay_id, events).await;
+            });
+        }
     }
 }

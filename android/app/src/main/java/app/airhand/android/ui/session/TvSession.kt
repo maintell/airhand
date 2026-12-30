@@ -75,6 +75,7 @@ import app.airhand.android.core.Code
 import app.airhand.android.core.GamepadSupport
 import app.airhand.android.core.Codec
 import app.airhand.android.core.OsKind
+import app.airhand.android.core.displayCode
 import app.airhand.android.core.Preset
 import app.airhand.android.data.ScaleMode
 import app.airhand.android.ui.Messages
@@ -280,7 +281,7 @@ fun TvSession(session: RemoteSession, view: RemoteView, pads: Gamepads?, onExit:
         AlertDialog(
             onDismissRequest = { confirmExit = false },
             title = { Text(stringResource(R.string.disconnect_title)) },
-            text = { Text(stringResource(R.string.disconnect_text, name.ifBlank { Code.format(session.code) })) },
+            text = { Text(stringResource(R.string.disconnect_text, name.ifBlank { displayCode(session.code) })) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmExit = false
@@ -358,7 +359,7 @@ private fun TvMenu(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 28.dp),
     ) {
-        Text(name.ifBlank { Code.format(session.code) }, color = Color.White, style = MaterialTheme.typography.headlineSmall)
+        Text(name.ifBlank { displayCode(session.code) }, color = Color.White, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(20.dp))
         TvMenuItem(
             if (audioOn) Icons.AutoMirrored.Outlined.VolumeUp else Icons.AutoMirrored.Outlined.VolumeOff,

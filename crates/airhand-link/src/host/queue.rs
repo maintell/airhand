@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use airhand_proto::SessionLane;
 use airhand_proto::framing;
-use airhand_proto::handshake::SEAL_OVERHEAD;
+use airhand_proto::intro::SEAL_OVERHEAD;
 use airhand_proto::session::{HostMsg, MAX_GAMEPADS};
 use bytes::Bytes;
 
@@ -95,6 +95,7 @@ impl Place {
             | HostMsg::Applications { .. }
             | HostMsg::Gamepad { .. }
             | HostMsg::Files(_)
+            | HostMsg::ToolResult { .. }
             // 终端的输出按顺序排队（排满了稍后再试，见 super::terminal）
             | HostMsg::Terminal(_) => queued(None),
         }

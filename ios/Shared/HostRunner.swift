@@ -26,20 +26,21 @@ final class HostRunner {
     func start() {
         Native.initialize()
         let s = AppSettings.load()
-        guard !s.server.trimmingCharacters(in: .whitespaces).isEmpty else {
-            fail(L.t("share_ext_no_server"))
+        let acc = DeviceAccountStore.load()
+        guard acc.enrolled && acc.ready && acc.loggedIn else {
+            fail(L.t("share_not_registered"))
             return
         }
         let screen = ScreenEncoder.screenPixels()
-        var cfg: JSON = [
-            "server": s.server, "fingerprint": s.fingerprint, "trust": s.primaryRelay.trustJson,
-            "name": deviceName(s), "os": osName, "identity": IdentityStore.load() ?? NSNull(),
+        let cfg: JSON = [
+            "server": acc.relayEndpoint, "fingerprint": acc.relayFingerprint, "trust": s.v11RelayTrust,
+            "name": acc.displayName.trimmingCharacters(in: .whitespaces).isEmpty ? deviceName(s) : acc.displayName,
+            "os": osName, "identity": IdentityStore.load() ?? NSNull(),
             "version": (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0",
             "displays": [DisplayInfo(index: 0, name: UIDevice.current.model, width: screen.width, height: screen.height, primary: true).json],
             "codecs": ScreenEncoder.codecs.map(\.wire), "input": false, "touch": false, "actions": [String](), "platform": "ios",
-            "pairing": PairingFile.load() ?? NSNull(),
+            "reclaim": NSNull(), "device": acc.json,
         ]
-        if let c = SavedHostCode.load() { cfg["reclaim"] = ["code": c.code, "secret": c.secret] } else { cfg["reclaim"] = NSNull() }
         do {
             host = try Native.hostStart(Json.string(cfg))
         } catch {
@@ -47,7 +48,7 @@ final class HostRunner {
             return
         }
         live = HostLive(running: true, updated: Date().timeIntervalSince1970)
-        live.code = SavedHostCode.load()?.code
+        live.deviceId = acc.deviceId
         video = ScreenEncoder(host: host)
         audio = AppAudioEncoder(host: host)
         let h = host
@@ -142,9 +143,12 @@ final class HostRunner {
                     }
                 }
             case "registered":
-                if let code = e.int("code"), let secret = e.str("secret") {
+                if let code = e.int("code"), code > 0, let secret = e.str("secret") {
                     SavedHostCode(code: code, secret: secret).save()
                     update { $0.code = code }
+                } else {
+                    // v11：没有控制码，设备身份由控制面设备证书/设备 ID 决定
+                    update { $0.code = nil }
                 }
             case "pairing":
                 if let st = e.obj("state") {
@@ -158,13 +162,23 @@ final class HostRunner {
             case "controllers":
                 let list = (e.arr("list") ?? []).compactMap { $0 as? JSON }.map {
                     HostLive.Viewer(id: $0.str("id") ?? "", key: $0.str("key") ?? "", name: $0.str("name") ?? "", ip: $0.str("ip") ?? "",
-                                    safety: $0.str("safety") ?? "", justPaired: $0.bool("justPaired"))
+                                    safety: $0.str("safety") ?? "", justPaired: $0.bool("justPaired"), viewOnly: $0.bool("viewOnly"))
                 }
                 for v in list where !announced.contains(v.key) {
                     announced.insert(v.key)
                     notify(v)
                 }
                 update { $0.viewers = list }
+            case "consentRequest":
+                let req = HostLive.Consent(
+                    sessionId: e.str("sessionId") ?? "", name: e.str("name") ?? "", ip: e.str("ip") ?? "",
+                    deviceId: e.str("deviceId") ?? "", scopes: e.int("scopes") ?? 0,
+                    deadlineMs: (e["deadlineMs"] as? NSNumber)?.int64Value ?? 0)
+                update { $0.consent = req }
+                notifyConsent(req)
+            case "consentResolved":
+                let id = e.str("sessionId") ?? ""
+                update { if $0.consent?.sessionId == id || id.isEmpty { $0.consent = nil } }
             case "video":
                 let on = e.bool("active")
                 video?.active = on
@@ -199,6 +213,15 @@ final class HostRunner {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "viewer-\(v.key)", content: c, trigger: nil))
     }
 
+    /// 有人在请求连接本机：通知手机前的人（App 在前台时直接弹出允许 / 拒绝）
+    private func notifyConsent(_ req: HostLive.Consent) {
+        let c = UNMutableNotificationContent()
+        c.title = L.t("host_consent_title")
+        c.body = L.t("host_consent_text", req.name.isEmpty ? L.t("unknown_device") : req.name, req.ip)
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "consent-\(req.sessionId)", content: c, trigger: nil))
+    }
+
     /// App 发来的命令
     private func command() {
         guard let c = SharedStore.read(SharedStore.hostCommandFile, as: HostCommand.self), c.id != lastCommand, host != 0 else { return }
@@ -206,6 +229,12 @@ final class HostRunner {
         switch c.op {
         case "stop":
             fail(L.t("share_stopped_by_user"))
+        case "consent":
+            if let sid = c.sessionId, let accept = c.accept {
+                var reply: JSON = ["op": "consent", "sessionId": sid]
+                reply["accept"] = accept
+                if let err = Native.hostCall(host, Json.string(reply)) { Log.warn("host consent: \(err)") }
+            }
         case "kickAll", "newCode", "newPairingCode", "forgetPaired":
             if c.op == "newCode" { announced.removeAll() }
             if let err = Native.hostCall(host, Json.string(["op": c.op])) { Log.warn("host \(c.op): \(err)") }

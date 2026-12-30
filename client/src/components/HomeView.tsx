@@ -78,7 +78,9 @@ function hostStatus(h: HostState | null): { tone: Tone; label: MsgKey } {
   if (h.runtime === "stopped") return { tone: "bad", label: "host.status.stopped" };
   if (h.runtime === "starting") return { tone: "warn", label: "host.status.starting" };
   if (h.runtime === "elsewhere") return { tone: "muted", label: "host.status.elsewhere" };
-  if (h.server.state === "connected" && h.code) return { tone: "good", label: "host.status.online" };
+  if (h.server.state === "connected" && (h.code || store.get().app?.protocolVersion === 11)) {
+    return { tone: "good", label: "host.status.online" };
+  }
   if (h.server.state === "disconnected") return { tone: "bad", label: "host.status.offline" };
   return { tone: "warn", label: "host.status.connecting" };
 }
@@ -86,6 +88,7 @@ function hostStatus(h: HostState | null): { tone: Tone; label: MsgKey } {
 function ThisDevice({ host }: { host: HostState | null }) {
   const t = useT();
   const name = useStore((s) => s.app?.hostname);
+  const v11 = useStore((s) => s.app?.protocolVersion === 11);
   const status = hostStatus(host);
   const running = host?.runtime === "running";
   const [viewing, setViewing] = useState(false);
@@ -116,7 +119,7 @@ function ThisDevice({ host }: { host: HostState | null }) {
         </>
       )}
       {host && <HostAlerts host={host} />}
-      {running && <Codes host={host} />}
+      {running && (v11 ? <DeviceIdentity /> : <Codes host={host} />)}
       {running && host.viewOnly != null && (
         <details className="host-access">
           <summary>
@@ -255,6 +258,56 @@ function Codes({ host }: { host: HostState }) {
       <span role="status" className={copied === "failed" ? "field-error" : "visually-hidden"}>
         {copied && t(copied === "failed" ? "common.copyFailed" : "common.copied")}
       </span>
+    </div>
+  );
+}
+
+/** v11：本机的设备身份（设备 UUID 来自控制面）；未注册时引导到设置。 */
+function DeviceIdentity() {
+  const t = useT();
+  const device = useStore((s) => s.device);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1800);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  if (!device) return null;
+  if (!device.enrolled) {
+    return (
+      <div className="alert warn" role="status">
+        <IconWarn size={16} />
+        <span className="alert-text">{t("device.hostNotReady")}</span>
+        <button type="button" className="ghost-btn small" onClick={() => store.openSettings("device")}>
+          {t("device.openSettings")}
+        </button>
+      </div>
+    );
+  }
+  const id = device.deviceId ?? "";
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopied(true);
+    } catch {
+      /* 剪贴板不可用时忽略 */
+    }
+  };
+  return (
+    <div className="pairing-row">
+      <div className="code-label">
+        <span>{t("device.deviceId")}</span>
+        {device.controlPlaneName && (
+          <span className="field-hint ellipsis" title={device.controlPlaneName}>{device.controlPlaneName}</span>
+        )}
+      </div>
+      <div className="pairing-actions">
+        <span className="mono" style={{ fontSize: 12, overflowWrap: "anywhere" }}>{id}</span>
+        <button type="button" className="icon-btn" title={t("common.copy")} aria-label={t("common.copy")}
+          onClick={() => void copy()}>
+          {copied ? <IconCheck size={20} /> : <IconCopy size={20} />}
+        </button>
+      </div>
     </div>
   );
 }

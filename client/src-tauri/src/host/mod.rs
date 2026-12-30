@@ -307,6 +307,26 @@ async fn run(
     let mut terminals = host_terms.subscribe();
     loop {
         let link = links.borrow_and_update().clone();
+        if !config::v11_ready() {
+            // 还没有完成 v11 设备注册（没有设备证书/中继配置）：不要用空身份反复连中继
+            info!("waiting for v11 device enrollment before connecting the host");
+            loop {
+                tokio::select! {
+                    Ok(()) = links.changed() => break,
+                    Ok(()) = terminals.changed() => {
+                        let list = host_terms.list();
+                        events.hub.send_if_modified(|s| {
+                            if s.host.terminals == list {
+                                return false;
+                            }
+                            s.host.terminals = list;
+                            true
+                        });
+                    }
+                }
+            }
+            continue;
+        }
         {
             // 现在的控制码（第一次启动时是 config.toml 里保存的）：第一次连接就取回它
             let reclaim = code.current();

@@ -22,10 +22,11 @@ use std::time::Duration;
 
 use airhand_link::ServerState;
 use airhand_link::host::{
-    Admission, Encoded, Gate, HostCmd, HostEvents, Outbox, Pairing, PairingState, PairingStore,
+    Admission, Consent, Encoded, Gate, HostCmd, HostEvents, Outbox, Pairing, PairingState,
+    PairingStore,
 };
 use airhand_link::secure::{Identity, PairingAttempt};
-use airhand_proto::handshake::PublicKey;
+use airhand_proto::intro::PublicKey;
 use airhand_proto::session::{
     Codec, DisplayInfo, EncoderInfo, HostMsg, Notice, Platform, SystemAction,
 };
@@ -111,6 +112,11 @@ pub enum Op {
     NewPairingCode,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
+    /// v11 主机同意：界面回答之前的 `consentRequest` 事件
+    Consent {
+        session_id: String,
+        accept: bool,
+    },
 }
 
 /// 会话开始时告诉控制端的信息，以及之后的变化
@@ -141,6 +147,8 @@ pub(crate) struct Shared {
     view_only: watch::Sender<bool>,
     /// 配对码和配对过的控制端（认的是它们在端到端握手里的公钥，服务器冒充不了），由 Kotlin 保存
     pairing: Pairing,
+    /// v11 等待界面回答的主机同意请求：会话 id → 回答通道
+    consents: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>,
     /// 本机的端到端加密身份
     identity: Identity,
     /// 每个会话的剪贴板文件（控制端也支持时才有）：会话 id → Files
@@ -173,7 +181,7 @@ pub(crate) struct ControllerView {
     /// 控制端在加密握手里确认过的名称
     pub name: String,
     ip: String,
-    /// 安全码：控制端显示的是同一个，两边的人可以对一下（见 `airhand_proto::handshake`）
+    /// 安全码：控制端显示的是同一个，两边的人可以对一下（见 `airhand_proto::intro`）
     pub safety: String,
     /// 这次刚用配对码配对（不是之前配对过的）
     #[serde(rename = "justPaired")]
@@ -215,7 +223,7 @@ impl Shared {
             ip: ip.to_string(),
             safety: admitted.safety.clone(),
             just_paired: admitted.admission == Admission::Paired,
-            view_only: admitted.mode == airhand_proto::handshake::SessionMode::ViewOnly,
+            view_only: admitted.mode == airhand_proto::intro::SessionMode::ViewOnly,
         });
         self.report_controllers();
     }
@@ -277,6 +285,7 @@ impl Host {
             controllers: Mutex::default(),
             view_only: watch::Sender::new(cfg.view_only || cfg.platform == Platform::Ios),
             pairing,
+            consents: Mutex::default(),
             identity,
             files: Mutex::default(),
         });
@@ -389,6 +398,14 @@ impl Host {
             }
             Op::NewPairingCode => sh.pairing.new_code(),
             Op::ForgetPaired => sh.pairing.forget(),
+            Op::Consent { session_id, accept } => {
+                let id = session_id.trim().parse::<u64>().ok();
+                if let Some(id) = id
+                    && let Some(tx) = sh.consents.lock().unwrap().remove(&id)
+                {
+                    let _ = tx.send(accept);
+                }
+            }
         }
         Ok(())
     }
@@ -433,6 +450,39 @@ impl HostEvents for Shared {
         // 更换控制码：配对码也换一个、配对过的全部忘掉（和桌面版一样）；只是断开所有控制端的话，配对过的还能连回来
         if cmd == HostCmd::NewCode {
             self.pairing.reset();
+        }
+    }
+
+    fn consent(&self, req: Consent) -> impl std::future::Future<Output = bool> + Send {
+        async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.consents.lock().unwrap().insert(req.session_id, tx);
+            self.event(json!({
+                "type": "consentRequest",
+                "sessionId": req.session_id.to_string(),
+                "name": req.peer.name,
+                "ip": req.peer.ip.to_string(),
+                "deviceId": crate::device::format_uuid16(&req.peer.device_id),
+                "scopes": req.scopes,
+                "deadlineMs": req.deadline_ms,
+            }));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let remaining = req.deadline_ms.saturating_sub(now);
+            let accepted = tokio::time::timeout(Duration::from_millis(remaining), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+            self.consents.lock().unwrap().remove(&req.session_id);
+            self.event(json!({
+                "type": "consentResolved",
+                "sessionId": req.session_id.to_string(),
+                "accepted": accepted,
+            }));
+            accepted
         }
     }
 }

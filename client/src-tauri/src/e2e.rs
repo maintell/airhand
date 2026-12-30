@@ -15,7 +15,7 @@ use airhand_link::merge::Video;
 use airhand_link::net::Signal;
 use airhand_link::secure::{self, Identity, InitiatorParams, Sealer};
 use airhand_link::wire::{read_msg, write_msg};
-use airhand_proto::handshake::SEAL_OVERHEAD;
+use airhand_proto::intro::SEAL_OVERHEAD;
 use airhand_proto::media::{self, AudioHeader, VideoHeader};
 use airhand_proto::session::{
     ByeReason, Codec, ControllerDatagram, ControllerMsg, GamepadSupport, HostMsg, InputEvent,

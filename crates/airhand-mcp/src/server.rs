@@ -70,7 +70,25 @@ impl McpServer {
                 let Some(tool) = self.tool(name) else {
                     return Err(RpcError::invalid_params(format!("Unknown tool: {name}")));
                 };
-                let mut result = match (tool.handler)(self.peers.clone(), args, cancel).await {
+                // 所有远程工具（有 peer 且映射到 agent.* scope）执行前必须拿到被控端校验过的 PermitToken
+                let gate = match crate::peer::tool_scope(name) {
+                    Some(scope) if args.get("peer").and_then(Value::as_str).is_some() => {
+                        match self.peers.authorize_tool(name, scope, &args).await {
+                            Ok(g) => g,
+                            Err(e) => {
+                                let mut result = json!({ "content": [{"type": "text", "text": e.text()}], "isError": true });
+                                add_complete_if_modern(&mut result, era, &self.env.version);
+                                return Ok(result);
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let outcome = (tool.handler)(self.peers.clone(), args, cancel).await;
+                if let Some((sid, scope_idx)) = gate {
+                    self.peers.release_tool(sid, scope_idx).await;
+                }
+                let mut result = match outcome {
                     Ok(out) => json!({ "content": out.content() }),
                     Err(e) => json!({ "content": [{"type": "text", "text": e.text()}], "isError": true }),
                 };
@@ -126,6 +144,7 @@ mod tests {
             devices: vec![],
             version: "0.5.8".into(),
             session_guard: None,
+            token_watch: None,
         }
     }
 
@@ -165,6 +184,116 @@ mod tests {
             .request(&json!(3), "tools/call", &json!({"name": "nope", "arguments": {}}), Era::Legacy, Cancel::new())
             .await;
         assert_eq!(unknown["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn every_registered_tool_validates_missing_arguments() {
+        let s = McpServer::new(test_env());
+        let reg = crate::tools::registry();
+        assert_eq!(reg.len(), 30);
+        for tool in &reg {
+            // 本地工具不需要 peer；wait 没有必需参数
+            if matches!(tool.name, "airhand_peer_list" | "airhand_wait") {
+                continue;
+            }
+            let r = s
+                .request(
+                    &json!(1),
+                    "tools/call",
+                    &json!({"name": tool.name, "arguments": {}}),
+                    Era::Legacy,
+                    Cancel::new(),
+                )
+                .await;
+            assert!(r.get("error").is_none(), "{}: {r}", tool.name);
+            assert_eq!(r["result"]["isError"], true, "{} should fail without args: {r}", tool.name);
+            let text = r["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                text.contains("invalid_argument") || text.contains("invalid_device") || text.contains("invalid"),
+                "{} should report an argument error: {text}",
+                tool.name
+            );
+        }
+        // peer_list 不依赖网络/设备也可工作
+        let r = s
+            .request(
+                &json!(2),
+                "tools/call",
+                &json!({"name": "airhand_peer_list", "arguments": {}}),
+                Era::Legacy,
+                Cancel::new(),
+            )
+            .await;
+        assert!(r["result"].get("isError").is_none(), "{r}");
+    }
+
+    static GATE_HANDLER_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn gate_stub(_: Arc<PeerManager>, _: Value, _: Cancel) -> BoxFuture<ToolResult<ToolOutput>> {
+        GATE_HANDLER_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(ToolOutput::Json(json!({"ran": true}))) })
+    }
+
+    #[tokio::test]
+    async fn every_remote_tool_must_pass_permit_gate_before_handler() {
+        let mut tools = vec![ToolDef {
+            name: "airhand_peer_list",
+            title: "list",
+            description: "local stub for gate test",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            schema: || schema_object(json!({}), &[]),
+            handler: gate_stub,
+        }];
+        let mut remote = 0;
+        for t in crate::tools::registry() {
+            if crate::peer::tool_scope(t.name).is_some() {
+                remote += 1;
+                tools.push(ToolDef {
+                    name: t.name,
+                    title: t.title,
+                    description: "remote stub for permit gate coverage",
+                    read_only: true,
+                    destructive: false,
+                    open_world: false,
+                    schema: || schema_object(json!({"peer": s_prop("peer")}), &["peer"]),
+                    handler: gate_stub,
+                });
+            }
+        }
+        assert_eq!(remote, 25);
+        let s = McpServer::with_tools(test_env(), tools);
+        for t in crate::tools::registry() {
+            if crate::peer::tool_scope(t.name).is_none() {
+                continue;
+            }
+            // 用不存在的 peer：许可门禁应最先失败，处理器绝不能被调用
+            let r = s
+                .request(
+                    &json!(1),
+                    "tools/call",
+                    &json!({"name": t.name, "arguments": {"peer": "deadbeef"}}),
+                    Era::Legacy,
+                    Cancel::new(),
+                )
+                .await;
+            assert_eq!(r["result"]["isError"], true, "{} should be blocked: {r}", t.name);
+            let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(body["code"], "peer_not_found", "{} should fail at permit gate: {r}", t.name);
+        }
+        // 本地工具不走许可门禁，处理器正常执行
+        let r = s
+            .request(
+                &json!(2),
+                "tools/call",
+                &json!({"name": "airhand_peer_list", "arguments": {}}),
+                Era::Legacy,
+                Cancel::new(),
+            )
+            .await;
+        assert!(r["result"].get("isError").is_none(), "{r}");
+        assert_eq!(GATE_HANDLER_HITS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

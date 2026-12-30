@@ -143,7 +143,7 @@ object Commands {
     fun deviceAction(device: SavedDevice, action: DeviceAction): JSONObject = JSONObject()
         .put("cmd", "deviceAction")
         .put("code", device.code)
-        .put("hostKey", requireNotNull(device.hostKey))
+        .put("hostKey", device.hostKey ?: "")
         .put("resume", Resume.toJson(device.resume))
         .put("action", action.wire)
 
