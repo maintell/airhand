@@ -146,7 +146,7 @@ final class DeviceAccountStore {
         SharedStore.readRaw(SharedStore.deviceAccountFile).map { DeviceAccount(json: $0) } ?? DeviceAccount()
     }
 
-    private func save() { SharedStore.writeRaw(SharedStore.deviceAccountFile, value.json()) }
+    private func save() { SharedStore.writeRaw(SharedStore.deviceAccountFile, value.json) }
 
     /// 在主线程更新本地配置（控制面地址、CA、设备名等）并写回共享文件。
     func update(_ f: @escaping (inout DeviceAccount) -> Void) {
@@ -166,7 +166,7 @@ final class DeviceAccountStore {
     }
 
     func call(_ cmd: JSON, completion: ((JSON) -> Void)? = nil) {
-        let settings = value.json()
+        let settings = value.json
         let begin = {
             self.error = nil
             self.pending += 1
