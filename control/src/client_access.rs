@@ -442,7 +442,8 @@ pub fn binding_for(conn: &Connection, device_id: &str) -> rusqlite::Result<Optio
         if stale.is_some() {
             conn.execute("DELETE FROM device_token_bindings WHERE device_id=?1", [device_id])?;
         }
-        return Ok(None);
+        // 网页控制台是特殊客户端：没有显式 token 绑定时默认拥有 SystemAdmin 角色，可管理/控制所有客户端
+        return web_console_binding(conn, device_id);
     };
     let Some(role) = ClientRole::parse(&role_s) else {
         return Ok(None);
@@ -474,6 +475,58 @@ pub fn binding_for(conn: &Connection, device_id: &str) -> rusqlite::Result<Optio
         identity,
         remark,
         verified_at,
+    }))
+}
+
+/// 网页控制台（`device_class='web'`）的默认特殊角色：未绑定 token 时视为 SystemAdmin，
+/// 可列出并控制所有租户下的客户端。绑定主体取一个活跃超级管理员，满足授权与会话外键。
+fn web_console_binding(conn: &Connection, device_id: &str) -> rusqlite::Result<Option<ClientBinding>> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT d.tenant_id, COALESCE(tn.name,''), d.device_class
+             FROM devices d LEFT JOIN tenants tn ON tn.id=d.tenant_id
+             WHERE d.id=?1 AND d.status='active'",
+            [device_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((tenant_id, tenant_name, device_class)) = row else {
+        return Ok(None);
+    };
+    if device_class != "web" {
+        return Ok(None);
+    }
+    let principal: Option<String> = conn
+        .query_row(
+            "SELECT u.id FROM users u
+             JOIN user_roles ur ON ur.user_id=u.id
+             JOIN roles r ON r.id=ur.role_id
+             WHERE r.name='super_admin' AND u.status='active'
+             ORDER BY u.created_at LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .or(conn
+            .query_row(
+                "SELECT id FROM users WHERE status='active' ORDER BY created_at LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?);
+    let Some(principal) = principal else {
+        return Ok(None);
+    };
+    Ok(Some(ClientBinding {
+        device_id: device_id.to_string(),
+        token_id: principal,
+        tenant_id,
+        tenant_name: if tenant_name.is_empty() { "未分配".into() } else { tenant_name },
+        role: ClientRole::SystemAdmin,
+        authorized_tenants: Vec::new(),
+        identity: String::new(),
+        remark: String::new(),
+        verified_at: now_ms(),
     }))
 }
 

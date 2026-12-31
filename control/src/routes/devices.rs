@@ -649,34 +649,20 @@ pub fn device_json(conn: &rusqlite::Connection, row: &rusqlite::Row<'_>) -> rusq
                 .ok()
                 .flatten()
         });
-    // 生效角色/租户/身份/备注：有效 token 绑定优先，其次设备自身字段
-    let binding: Option<(String, String, String, String, String)> = conn
-        .query_row(
-            "SELECT t.role, t.tenant_id, tn.name, COALESCE(t.identity,''), COALESCE(t.remark,'')
-             FROM device_token_bindings b JOIN api_tokens t ON t.id=b.token_id
-             JOIN tenants tn ON tn.id=t.tenant_id
-             WHERE b.device_id=?1 AND t.revoked_at IS NULL
-               AND (t.expires_at IS NULL OR t.expires_at > ?2)",
-            params![id, now_ms()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
+    // 生效角色/租户/身份/备注：有效 token 绑定（以及 Web 控制台的 SystemAdmin 特殊角色）优先，其次设备自身字段
+    let binding = crate::client_access::binding_for(conn, &id)?;
     let device_tenant: String = row.get("tenant_id")?;
     let device_identity: String = row.get::<_, Option<String>>("identity")?.unwrap_or_default();
     let device_remark: String = row.get::<_, Option<String>>("remark")?.unwrap_or_default();
     let (role, role_label, tenant_id, tenant_name, identity, remark) = match binding {
-        Some((role, tenant_id, tenant_name, b_identity, b_remark)) => {
-            let parsed = crate::client_access::ClientRole::parse(&role)
-                .unwrap_or(crate::client_access::ClientRole::GuestUser);
-            (
-                parsed.as_str().to_string(),
-                parsed.label().to_string(),
-                tenant_id,
-                tenant_name,
-                if b_identity.trim().is_empty() { device_identity } else { b_identity },
-                if b_remark.trim().is_empty() { device_remark } else { b_remark },
-            )
-        }
+        Some(b) => (
+            b.role.as_str().to_string(),
+            b.role.label().to_string(),
+            b.tenant_id,
+            b.tenant_name,
+            if b.identity.trim().is_empty() { device_identity } else { b.identity },
+            if b.remark.trim().is_empty() { device_remark } else { b.remark },
+        ),
         None => {
             let tn: Option<String> = conn
                 .query_row("SELECT name FROM tenants WHERE id=?1", [&device_tenant], |r| r.get(0))

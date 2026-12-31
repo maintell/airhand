@@ -2976,6 +2976,57 @@ async fn auto_enroll_reuses_device_by_mac_and_hostname() {
     let _ = (cert5, code2, code3, code5);
 }
 
+/// 网页控制台（device_class=web）是特殊客户端：默认 SystemAdmin，可列出并控制所有客户端。
+#[tokio::test]
+async fn web_console_is_system_admin_and_can_manage_all_devices() {
+    let ctx = setup().await;
+    let (host_id, _host_cert, host_code, _) =
+        auto_enroll_mac(&ctx, "host", "TARGET-HOST", "target-host", "", "", &["AA:BB:CC:DD:EE:11"]).await;
+    let (web_id, web_cert, web_code, _) =
+        auto_enroll_mac(&ctx, "web", "web-console", "web-console", "网页控制台", "管理端 Web", &["AA:BB:CC:DD:EE:22"]).await;
+
+    let (status, _, text, me) = call_with_cert(&ctx.app, "GET", "/api/v1/client/me", &[], None, Some(&web_cert)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(me["deviceId"], web_id.as_str());
+    assert_eq!(me["role"], "system_admin");
+    assert_eq!(me["roleLabel"], "SystemAdmin");
+
+    let (status, _, text, tree) = call_with_cert(&ctx.app, "GET", "/api/v1/client/tree", &[], None, Some(&web_cert)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(tree["role"], "system_admin");
+    let devices: Vec<&Value> = tree["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["devices"].as_array().unwrap().iter())
+        .collect();
+    assert!(devices.iter().any(|d| d["deviceId"] == host_id.as_str() && d["shortCode"] == host_code.as_str()));
+    assert!(!devices.iter().any(|d| d["deviceId"] == web_id.as_str()), "web console shouldn't list itself");
+
+    let (status, _, text, targets) = call_with_cert(&ctx.app, "GET", "/api/v1/client/targets", &[], None, Some(&web_cert)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(targets["items"].as_array().unwrap().iter().any(|d| d["deviceId"] == host_id.as_str()));
+
+    let (status, _, text, tok) =
+        call_with_cert(&ctx.app, "POST", "/api/v1/client/session-token", &[], Some(json!({})), Some(&web_cert)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(tok["role"], "system_admin");
+    assert_eq!(tok["tenantId"], me["tenantId"]);
+    assert!(tok["accessToken"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // 管理端设备列表也显示网页控制台为 SystemAdmin
+    let (status, _, text, list) = call(&ctx.app, "GET", "/api/v1/devices", &ctx.admin_headers(), None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let web_dev = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["shortCode"] == web_code.as_str())
+        .expect("web device missing");
+    assert_eq!(web_dev["role"], "system_admin");
+    assert_eq!(web_dev["roleLabel"], "SystemAdmin");
+}
+
 async fn create_token(ctx: &Ctx, name: &str, role: &str, identity: &str, remark: &str) -> (String, String) {
     let (status, _, text, v) = call(
         &ctx.app,
