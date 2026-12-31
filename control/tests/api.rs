@@ -2947,13 +2947,19 @@ async fn auto_enroll_reuses_device_by_mac_and_hostname() {
         Some(json!({
             "hostname": "DESKTOP-RENAMED",
             "macs": [mac_a],
-            "network": [{"name": "以太网", "mac": mac_a}],
+            "network": [
+                {"name": "以太网", "mac": mac_a},
+                {"name": "VMware Network Adapter VMnet1", "mac": "00:50:56:C0:00:01"},
+            ],
         })),
         Some(&cert4),
     ).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(reported["online"], true);
     assert_eq!(reported["shortCode"], code4.as_str());
+    // 顶层 macs 已提交时，network 里的虚拟网卡 mac 不能被合并进设备 MAC
+    assert_eq!(reported["macs"].as_array().unwrap().len(), 1);
+    assert_eq!(reported["macs"][0], mac_a);
     let (status, _, _, online_list) =
         call(&ctx.app, "GET", "/api/v1/devices?online=true", &ctx.admin_headers(), None).await;
     assert_eq!(status, StatusCode::OK);

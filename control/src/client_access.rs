@@ -221,15 +221,12 @@ pub fn macs_from_json(raw: &str) -> Vec<String> {
 
 /// 请求里提交的 MAC：显式 `macs` 优先并合并 network 适配器里的 `mac` 字段。
 pub fn collect_request_macs(explicit: &[String], network: &Value) -> Vec<String> {
-    let mut list: Vec<String> = explicit.to_vec();
-    list.extend(
-        network
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.get("mac").and_then(Value::as_str).map(str::to_string)),
-    );
-    normalize_macs(list)
+    // 客户端把物理网卡 MAC 放在顶层 macs；只有老客户端没有提交 macs 时才退回 network 里的 mac
+    let explicit = normalize_macs(explicit.iter().cloned());
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    macs_from_network(network)
 }
 
 pub fn macs_json_for(macs: &[String]) -> Option<String> {
@@ -267,12 +264,11 @@ pub fn find_existing_device_for_enroll(
         let macs_raw: String = r.get(5)?;
         let network_raw: String = r.get(6)?;
         let mut found = macs_from_json(&macs_raw);
-        if let Ok(net) = serde_json::from_str::<Value>(&network_raw) {
-            for m in macs_from_network(&net) {
-                if !found.contains(&m) {
-                    found.push(m);
-                }
-            }
+        // 老设备的 macs_json 为空时才从 network 里找 mac；避免把虚拟网卡的 mac 混进匹配集合
+        if found.is_empty()
+            && let Ok(net) = serde_json::from_str::<Value>(&network_raw)
+        {
+            found = macs_from_network(&net);
         }
         Ok(ExistingDevice {
             id: r.get(0)?,

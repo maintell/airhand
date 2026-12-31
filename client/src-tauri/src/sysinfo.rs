@@ -105,7 +105,7 @@ pub fn network_info() -> serde_json::Value {
         if entry.is_none() {
             let mac = macs
                 .iter()
-                .find(|(n, _, _)| n == &name)
+                .find(|(n, _, physical)| n == &name && *physical)
                 .map(|(_, mac, _)| mac.clone());
             adapters.push(serde_json::json!({
                 "name": name,
