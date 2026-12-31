@@ -70,16 +70,22 @@ async fn main() -> Result<()> {
         arg_value("--data").unwrap_or_else(|| "/data".to_string()),
     );
     let listen_addr: std::net::SocketAddr = arg_value("--listen")
+        .or_else(|| env("AIRHAND_WEB_LISTEN"))
         .unwrap_or_else(|| "0.0.0.0:8080".to_string())
         .parse()
         .context("invalid --listen")?;
-    let web_root = std::path::PathBuf::from(arg_value("--web-root").unwrap_or_else(|| {
-        if std::path::Path::new("/app/index.html").is_file() {
-            "/app".into()
-        } else {
-            "../client/dist".into()
-        }
-    }));
+    // v11 也用同一个网页目录：命令行 --web-root 优先，其次 AIRHAND_WEB_ROOT（Docker 镜像里的 /usr/share/airhand/www）
+    let web_root = std::path::PathBuf::from(
+        arg_value("--web-root")
+            .or_else(|| env("AIRHAND_WEB_ROOT"))
+            .unwrap_or_else(|| {
+                if std::path::Path::new("/app/index.html").is_file() {
+                    "/app".into()
+                } else {
+                    "../client/dist".into()
+                }
+            }),
+    );
     // 容器/服务部署：配置了 AIRHAND_CONTROL_URL + AIRHAND_CONTROL_CA 且还没有 device.json 时，
     // 自动以 GuestUser 注册（web 设备），之后按客户端同一套身份/token/树形列表/AI Agent 方式运行。
     if !v11::is_v11(&data_dir)
