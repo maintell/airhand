@@ -15,6 +15,10 @@ RUN npm run build
 # ── 服务（Rust）──────────────────────────────────────
 # web/ 是独立的 Cargo 工作区，只用到 crates/ 里的两个库，不需要根目录的工作区和中转服务器
 FROM rust:1-slim-bookworm AS builder
+# airhand-mcp 依赖 openh264-sys2：编译 C++ 源码和汇编需要工具链（没有 nasm 时汇编会被跳过，但 C++ 不能缺）
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential nasm \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src/web
 COPY crates /src/crates
 COPY web/Cargo.toml web/Cargo.lock ./
