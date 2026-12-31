@@ -73,6 +73,8 @@ export interface Device {
   deviceClass: string
   managementMode: string
   status: string
+  online?: boolean
+  macs?: string[]
   groupId?: string | null
   groupName?: string | null
   ownerUserId?: string | null

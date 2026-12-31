@@ -59,6 +59,9 @@ impl Db {
         ensure_column(&conn, "devices", "remark", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&conn, "devices", "network_json", "TEXT NOT NULL DEFAULT '[]'")?;
         ensure_column(&conn, "devices", "windows_build", "TEXT NOT NULL DEFAULT ''")?;
+        // 0007 设备硬件标识：按物理网卡 MAC + 主机名复用原设备和 6 位 ID
+        ensure_column(&conn, "devices", "macs_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&conn, "device_enrollments", "macs_json", "TEXT NOT NULL DEFAULT '[]'")?;
         ensure_column(&conn, "api_tokens", "role", "TEXT NOT NULL DEFAULT 'tenant_user'")?;
         ensure_column(&conn, "api_tokens", "identity", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&conn, "api_tokens", "remark", "TEXT NOT NULL DEFAULT ''")?;

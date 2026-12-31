@@ -555,6 +555,7 @@ fn report_fields() -> Value {
         "identity": reg.identity.unwrap_or(d.identity),
         "remark": reg.remark.unwrap_or(d.remark),
         "network": crate::sysinfo::network_info(),
+        "macs": crate::sysinfo::physical_macs(),
         "posture": { "autostart": autostart },
     })
 }
@@ -626,6 +627,7 @@ fn auto_enroll_sync(
         "autoApprove": true,
         "windowsBuild": crate::sysinfo::windows_build_text(),
         "network": crate::sysinfo::network_info(),
+        "macs": crate::sysinfo::physical_macs(),
         "identity": identity.trim(),
         "remark": remark.trim(),
     });
@@ -1242,6 +1244,7 @@ fn enroll_impl(
         "autoApprove": true,
         "windowsBuild": crate::sysinfo::windows_build_text(),
         "network": crate::sysinfo::network_info(),
+        "macs": crate::sysinfo::physical_macs(),
         "identity": reg.identity.as_deref().unwrap_or(""),
         "remark": reg.remark.as_deref().unwrap_or(""),
     });

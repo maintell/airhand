@@ -94,6 +94,45 @@ fn hostname() -> String {
         .unwrap_or_else(|| "airhand-web".into())
 }
 
+/// 本机网卡 MAC（Linux 容器/主机读取 /sys/class/net）；控制面用于按硬件复用设备与 6 位 ID。
+pub(crate) fn host_macs() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out: Vec<String> = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+            return out;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == "lo" {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(format!("/sys/class/net/{name}/address")) else {
+                continue;
+            };
+            let hex: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            if hex.len() != 12 || hex.chars().all(|c| c == '0') || hex.chars().all(|c| c == 'F') {
+                continue;
+            }
+            let pairs: Vec<String> = (0..12).step_by(2).map(|i| hex[i..i + 2].to_string()).collect();
+            let mac = pairs.join(":");
+            if !out.contains(&mac) {
+                out.push(mac);
+            }
+        }
+        out.sort();
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 pub async fn run(args: &[String]) -> Result<()> {
     let opts = parse_args(args)?;
     let ca_pem = std::fs::read_to_string(&opts.ca)
@@ -180,6 +219,7 @@ async fn enroll_with(
         "windowsBuild": "",
         "arch": arch,
         "network": [],
+        "macs": host_macs(),
         "clientVersion": env!("CARGO_PKG_VERSION"),
         "displayName": name,
         "autoApprove": true,
@@ -269,6 +309,7 @@ async fn enroll_with(
     let device_doc = json!({
         "controlUrl": control_url,
         "deviceId": device_id,
+        "shortCode": approved["shortCode"].as_str().unwrap_or(""),
         "certFile": "device-cert.pem",
         "keyFile": "device-key.pem",
         "deviceCaFile": "device-ca.pem",
@@ -327,6 +368,9 @@ pub struct DeviceConfig {
     pub control_url: String,
     #[serde(rename = "deviceId")]
     pub device_id: String,
+    /// 控制面分配的 6 位 ID（获取成功后由客户端写入本地 device.json）
+    #[serde(rename = "shortCode", default)]
+    pub short_code: Option<String>,
     #[serde(rename = "certFile", default = "default_cert")]
     pub cert_file: String,
     #[serde(rename = "keyFile", default = "default_key")]

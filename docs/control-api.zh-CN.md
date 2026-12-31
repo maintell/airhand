@@ -8,8 +8,10 @@
 
 - 6 位 ID 范围 `100000`–`999999`，随机分配、冲突重试，**无前置 0**。
 - 设备被吊销时回收 6 位 ID；设备长期离线不回收。
-- 自动上报本机信息：主机名、操作系统与版本、Windows build、网卡名称与地址（含掩码/前缀）、客户端版本、自启动自检结果（`posture.autostart`）。
+- 自动上报本机信息：主机名、操作系统与版本、Windows build、物理网卡 MAC（`macs`）、网卡名称与地址（含掩码/前缀）、客户端版本、自启动自检结果（`posture.autostart`）。
+- **按物理网卡 MAC + 主机名复用设备**：客户端连入时提交物理网卡 MAC 列表与主机名；控制面若找到相同 MAC（或旧设备没有 MAC 数据时同主机名）的活跃设备，直接复用原设备 ID 和原 6 位 ID 并重新签发证书（旧证书随即失效），不再分配新 ID；客户端拿到 6 位 ID 后写入本地存储（桌面端 `config.toml` 的 `[device] short_code`/`device_id`，Web 端 `device.json` 的 `shortCode`/`deviceId`）。只有 MAC 不同的设备才会得到新的 6 位 ID。
 - 预留三个管理字段：租户、身份（`identity`）、备注（`remark`）；填写租户 token 后，身份/备注以 token 上的设置为准。
+- 管理端设备列表返回 `online`（活跃且最近 120 秒内有上报心跳为在线）、`lastSeenAt`、`macs` 等字段，支持按在线/离线筛选（`/api/v1/devices?online=true|false`），管理后台设备页每 15 秒刷新并显示在线列。
 
 ### 配置来源（优先级从高到低）
 

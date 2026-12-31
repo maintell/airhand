@@ -89,6 +89,9 @@ struct ReportBody {
     remark: Option<String>,
     #[serde(default)]
     network: Option<Value>,
+    /// 物理网卡 MAC 列表（用于按硬件匹配设备）
+    #[serde(default)]
+    macs: Vec<String>,
     #[serde(default)]
     posture: Option<Value>,
 }
@@ -110,6 +113,11 @@ async fn client_report(
         .network
         .as_ref()
         .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()));
+    let macs = crate::client_access::collect_request_macs(
+        &body.macs,
+        body.network.as_ref().unwrap_or(&Value::Null),
+    );
+    let macs_json = crate::client_access::macs_json_for(&macs);
     let posture = body
         .posture
         .as_ref()
@@ -126,11 +134,12 @@ async fn client_report(
             identity = CASE WHEN ?8 IS NOT NULL AND ?9 = 0 THEN ?8 ELSE identity END,
             remark = CASE WHEN ?10 IS NOT NULL AND ?9 = 0 THEN ?10 ELSE remark END,
             network_json = COALESCE(?11, network_json),
-            posture_json = COALESCE(?12, posture_json),
-            last_ip = COALESCE(?13, last_ip),
-            last_seen_at = ?14,
-            updated_at = ?14
-         WHERE id = ?15",
+            macs_json = COALESCE(?12, macs_json),
+            posture_json = COALESCE(?13, posture_json),
+            last_ip = COALESCE(?14, last_ip),
+            last_seen_at = ?15,
+            updated_at = ?15
+         WHERE id = ?16",
         params![
             body.display_name.unwrap_or_default().trim(),
             body.hostname.unwrap_or_default().trim(),
@@ -143,6 +152,7 @@ async fn client_report(
             if binding.is_some() { 1 } else { 0 },
             remark,
             network,
+            macs_json,
             posture,
             ip,
             now,

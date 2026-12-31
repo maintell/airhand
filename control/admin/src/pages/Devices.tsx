@@ -37,6 +37,7 @@ export function Devices({ me }: Props) {
   const [qInput, setQInput] = useState('')
   const [q, setQ] = useState('')
   const [status, setStatus] = useState('')
+  const [online, setOnline] = useState('')
   const [deviceClass, setDeviceClass] = useState('')
   const [groupId, setGroupId] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -56,11 +57,17 @@ export function Devices({ me }: Props) {
       get<ListResponse<Device>>('/api/v1/devices', {
         q: q || undefined,
         status: status || undefined,
+        online: online || undefined,
         class: deviceClass || undefined,
         groupId: groupId || undefined,
       }),
-    [q, status, deviceClass, groupId],
+    [q, status, online, deviceClass, groupId],
   )
+  // 在线状态来自客户端心跳，定时刷新列表让在线/离线保持实时
+  useEffect(() => {
+    const t = window.setInterval(() => devicesState.reload(), 15_000)
+    return () => window.clearInterval(t)
+  }, [devicesState.reload])
 
   const lookups = useAsync(async () => {
     const empty = { items: [] as DeviceGroup[] }
@@ -114,6 +121,11 @@ export function Devices({ me }: Props) {
           <option value="suspended">已暂停</option>
           <option value="revoked">已吊销</option>
         </select>
+        <select className="select" value={online} onChange={(e) => setOnline(e.target.value)}>
+          <option value="">全部在线状态</option>
+          <option value="true">在线</option>
+          <option value="false">离线</option>
+        </select>
         <select className="select" value={deviceClass} onChange={(e) => setDeviceClass(e.target.value)}>
           <option value="">全部类型</option>
           <option value="host">被控端</option>
@@ -165,6 +177,7 @@ export function Devices({ me }: Props) {
                   <th>设备</th>
                   <th>类型</th>
                   <th>状态</th>
+                  <th>在线</th>
                   <th>身份 / 备注</th>
                   <th>分组</th>
                   <th>负责人</th>
@@ -200,6 +213,11 @@ export function Devices({ me }: Props) {
                     </td>
                     <td>
                       <Status value={d.status} />
+                    </td>
+                    <td>
+                      <Badge tone={d.online ? 'ok' : 'muted'} dot>
+                        {d.online ? '在线' : '离线'}
+                      </Badge>
                     </td>
                     <td>
                       <div>{d.identity || <span className="muted">—</span>}</div>
@@ -266,7 +284,7 @@ function RemoteControlModal({ device, path, me, onClose }: { device: Device; pat
         : Promise.resolve(null),
     [device.id],
   )
-  const online = !!device.lastSeenAt && Date.now() - new Date(device.lastSeenAt).getTime() < 120_000
+  const online = device.online ?? (!!device.lastSeenAt && Date.now() - new Date(device.lastSeenAt).getTime() < 120_000)
   const result = sim.data
   const noScopes = result && result.allowedScopes.length === 0
 
@@ -613,6 +631,9 @@ function DeviceDrawer({
         <>
           <div className="row wrap" style={{ marginBottom: 4 }}>
             <Status value={device.status} />
+            <Badge tone={device.online ? 'ok' : 'muted'} dot>
+              {device.online ? '在线' : '离线'}
+            </Badge>
             <Badge tone="info">{statusText(device.deviceClass)}</Badge>
             <span className="mono muted">{device.id}</span>
           </div>
@@ -707,9 +728,16 @@ function DeviceDrawer({
                               .map((a) => `${a.address || '—'}${a.prefixLen != null ? `/${a.prefixLen}` : ''}${a.netmask ? ` (${a.netmask})` : ''}`)
                               .join(', ')
                           : `${n.ip || '—'}${n.prefix != null ? `/${n.prefix}` : ''}${n.mask ? ` (${n.mask})` : ''}`}
+                        {n.mac ? ` · MAC ${n.mac}` : ''}
                       </div>
                     ))}
                   </dd>
+                </div>
+              )}
+              {(device.macs ?? []).length > 0 && (
+                <div className="span-2">
+                  <dt>物理网卡 MAC</dt>
+                  <dd className="mono">{(device.macs ?? []).join('  ')}</dd>
                 </div>
               )}
               <div>

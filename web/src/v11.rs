@@ -135,6 +135,24 @@ fn url_encode(s: &str) -> String {
 }
 
 impl V11App {
+    /// 控制面返回本机 6 位 ID 后写回 device.json（客户端本地存储）。
+    fn persist_short_code(&self, code: &str) {
+        let code = code.trim();
+        if code.is_empty() {
+            return;
+        }
+        let path = self.data_dir.join("device.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else { return };
+        let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else { return };
+        if doc.get("shortCode").and_then(Value::as_str) == Some(code) {
+            return;
+        }
+        doc["shortCode"] = json!(code);
+        if let Err(e) = enroll::write_private(&path, doc.to_string().as_bytes()) {
+            warn!("can't persist shortCode to device.json: {e:#}");
+        }
+    }
+
     /// 本地租户 token：环境变量优先（外部管理），其次 data 目录的 tenant-token.txt。
     fn local_token(&self) -> Option<(&'static str, String)> {
         if let Some(t) = env_token() {
@@ -174,6 +192,11 @@ impl V11App {
         if !v.is_object() {
             v = json!({});
         }
+        if let Some(code) = v.get("shortCode").and_then(Value::as_str) {
+            self.persist_short_code(code);
+        } else if let Some(code) = &self.cfg.short_code {
+            v["shortCode"] = json!(code);
+        }
         let rt = self.runtime().await;
         let source = self.local_token().map(|(s, _)| s).unwrap_or("none");
         let bound = v.get("tokenBound").and_then(Value::as_bool).unwrap_or(false);
@@ -211,6 +234,7 @@ impl V11App {
             "arch": std::env::consts::ARCH,
             "clientVersion": env!("CARGO_PKG_VERSION"),
             "network": [],
+            "macs": enroll::host_macs(),
             "posture": {},
         });
         match self.client_request("POST", "/api/v1/client/report", Some(&body)).await {
@@ -935,6 +959,7 @@ mod tests {
             cfg: DeviceConfig {
                 control_url: format!("http://{addr}"),
                 device_id: device.into(),
+                short_code: None,
                 cert_file: "device-cert.pem".into(),
                 key_file: "device-key.pem".into(),
                 device_ca_file: "device-ca.pem".into(),

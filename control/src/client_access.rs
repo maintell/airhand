@@ -167,6 +167,149 @@ pub fn backfill_short_codes(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+// ───────────────────────────── 硬件标识（MAC + 主机名） ─────────────────────────────
+
+/// 规范化 MAC 为 `AA:BB:CC:DD:EE:FF`；去掉分隔符后必须是 12 位十六进制，全 0 / 全 F 丢弃。
+pub fn normalize_mac(raw: &str) -> Option<String> {
+    let hex: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if hex.len() != 12 || hex.chars().all(|c| c == '0') || hex.chars().all(|c| c == 'F') {
+        return None;
+    }
+    let pairs: Vec<String> = (0..12).step_by(2).map(|i| hex[i..i + 2].to_string()).collect();
+    Some(pairs.join(":"))
+}
+
+pub fn normalize_macs<I: IntoIterator<Item = String>>(macs: I) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in macs {
+        if let Some(m) = normalize_mac(&raw)
+            && !out.contains(&m)
+        {
+            out.push(m);
+        }
+    }
+    out
+}
+
+pub fn macs_from_network(network: &Value) -> Vec<String> {
+    network
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|item| item.get("mac").and_then(Value::as_str).map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .map(normalize_macs)
+        .unwrap_or_default()
+}
+
+pub fn macs_from_json(raw: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .map(normalize_macs)
+        .unwrap_or_default()
+}
+
+/// 请求里提交的 MAC：显式 `macs` 优先并合并 network 适配器里的 `mac` 字段。
+pub fn collect_request_macs(explicit: &[String], network: &Value) -> Vec<String> {
+    let mut list: Vec<String> = explicit.to_vec();
+    list.extend(
+        network
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("mac").and_then(Value::as_str).map(str::to_string)),
+    );
+    normalize_macs(list)
+}
+
+pub fn macs_json_for(macs: &[String]) -> Option<String> {
+    (!macs.is_empty()).then(|| serde_json::to_string(macs).unwrap_or_else(|_| "[]".into()))
+}
+
+#[derive(Debug, Clone)]
+pub struct ExistingDevice {
+    pub id: String,
+    pub tenant_id: String,
+    pub short_code: String,
+    pub display_name: String,
+    pub hostname: String,
+    pub macs: Vec<String>,
+}
+
+/// 按设备类型 +（物理网卡 MAC 交集，或旧设备无 MAC 数据时主机名相同）找活跃设备，用于复用原设备与 6 位 ID。
+/// `tenant_filter`：手动审批时限定在同一租户内；自动接入传 None（跨租户按硬件匹配）。
+pub fn find_existing_device_for_enroll(
+    conn: &Connection,
+    device_class: &str,
+    hostname: &str,
+    macs: &[String],
+    tenant_filter: Option<&str>,
+) -> rusqlite::Result<Option<ExistingDevice>> {
+    let host = hostname.trim().to_lowercase();
+    let mut stmt = conn.prepare(
+        "SELECT id, tenant_id, COALESCE(short_code,''), display_name, hostname,
+                COALESCE(macs_json,'[]'), COALESCE(network_json,'[]')
+         FROM devices
+         WHERE status='active' AND device_class=?1
+         ORDER BY COALESCE(last_seen_at, created_at) DESC, created_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([device_class], |r| {
+        let macs_raw: String = r.get(5)?;
+        let network_raw: String = r.get(6)?;
+        let mut found = macs_from_json(&macs_raw);
+        if let Ok(net) = serde_json::from_str::<Value>(&network_raw) {
+            for m in macs_from_network(&net) {
+                if !found.contains(&m) {
+                    found.push(m);
+                }
+            }
+        }
+        Ok(ExistingDevice {
+            id: r.get(0)?,
+            tenant_id: r.get(1)?,
+            short_code: r.get(2)?,
+            display_name: r.get(3)?,
+            hostname: r.get(4)?,
+            macs: found,
+        })
+    })?;
+    let mut host_only: Option<ExistingDevice> = None;
+    let mut mac_only: Option<ExistingDevice> = None;
+    for d in rows {
+        let d = d?;
+        if let Some(tf) = tenant_filter
+            && d.tenant_id != tf
+        {
+            continue;
+        }
+        let same_host = !host.is_empty() && d.hostname.trim().to_lowercase() == host;
+        if !macs.is_empty() && !d.macs.is_empty() {
+            if macs.iter().any(|m| d.macs.contains(m)) {
+                if same_host {
+                    return Ok(Some(d));
+                }
+                if mac_only.is_none() {
+                    mac_only = Some(d);
+                }
+            }
+        } else if same_host && host_only.is_none() {
+            // 旧设备还没有 MAC 数据（或客户端没拿到 MAC）：退回用主机名匹配
+            host_only = Some(d);
+        }
+    }
+    Ok(mac_only.or(host_only))
+}
+
 pub fn token_hash(token: &str) -> Vec<u8> {
     sha256(token.trim().as_bytes()).to_vec()
 }
@@ -702,7 +845,7 @@ pub fn device_status_json(
                     d.hostname, d.os, d.os_version, COALESCE(d.windows_build,''), d.arch,
                     d.client_version, d.device_class, d.status, COALESCE(d.identity,''),
                     COALESCE(d.remark,''), d.last_seen_at, d.last_ip,
-                    COALESCE(d.network_json,'[]'), COALESCE(d.posture_json,'{}')
+                    COALESCE(d.network_json,'[]'), COALESCE(d.posture_json,'{}'), COALESCE(d.macs_json,'[]')
              FROM devices d LEFT JOIN tenants tn ON tn.id=d.tenant_id WHERE d.id=?1",
             [device_id],
             |r| {
@@ -713,14 +856,15 @@ pub fn device_status_json(
                     r.get::<_, String>(9)?, r.get::<_, String>(10)?, r.get::<_, String>(11)?,
                     r.get::<_, String>(12)?, r.get::<_, String>(13)?, r.get::<_, String>(14)?,
                     r.get::<_, Option<i64>>(15)?, r.get::<_, Option<String>>(16)?,
-                    r.get::<_, String>(17)?, r.get::<_, String>(18)?,
+                    r.get::<_, String>(17)?, r.get::<_, String>(18)?, r.get::<_, String>(19)?,
                 ))
             },
         )
         .optional()?;
     let Some((id, short_code, cert_tenant, cert_tenant_name, display_name, hostname, os, os_version,
         windows_build, arch, client_version, device_class, status, identity, remark, last_seen_at,
-        last_ip, network_json, posture_json)) = row else { return Ok(None); };
+        last_ip, network_json, posture_json, macs_json)) = row else { return Ok(None); };
+    let online = status == "active" && last_seen_at.is_some_and(|t| t > now_ms() - 120_000);
     let (role, tenant_id, tenant_name, identity, remark, authorized) = match binding {
         Some(b) => (
             b.role,
@@ -764,8 +908,10 @@ pub fn device_status_json(
         "authorizedTenants": authorized,
         "tokenBound": binding.is_some(),
         "tokenId": binding.map(|b| b.token_id.clone()),
+        "online": online,
         "lastSeenAt": last_seen_at,
         "lastIp": last_ip,
+        "macs": macs_from_json(&macs_json),
         "network": serde_json::from_str::<Value>(&network_json).unwrap_or_default(),
         "posture": serde_json::from_str::<Value>(&posture_json).unwrap_or_default(),
     })))

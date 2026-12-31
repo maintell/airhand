@@ -635,6 +635,12 @@ pub fn device_json(conn: &rusqlite::Connection, row: &rusqlite::Row<'_>) -> rusq
     let id: String = row.get("id")?;
     let tags_json: String = row.get("tags_json")?;
     let tags: Value = serde_json::from_str(&tags_json).unwrap_or_default();
+    let status: String = row.get("status")?;
+    let last_seen: Option<i64> = row.get("last_seen_at")?;
+    let online = status == "active" && last_seen.is_some_and(|t| t > now_ms() - 120_000);
+    let macs = crate::client_access::macs_from_json(
+        &row.get::<_, Option<String>>("macs_json")?.unwrap_or_else(|| "[]".into()),
+    );
     let group_name: Option<String> = row
         .get::<_, Option<String>>("group_id")?
         .and_then(|gid| {
@@ -700,7 +706,9 @@ pub fn device_json(conn: &rusqlite::Connection, row: &rusqlite::Row<'_>) -> rusq
         "clientVersion": row.get::<_, String>("client_version")?,
         "deviceClass": row.get::<_, String>("device_class")?,
         "managementMode": row.get::<_, String>("management_mode")?,
-        "status": row.get::<_, String>("status")?,
+        "status": status,
+        "online": online,
+        "macs": macs,
         "groupId": row.get::<_, Option<String>>("group_id")?,
         "groupName": group_name,
         "ownerUserId": row.get::<_, Option<String>>("owner_user_id")?,
@@ -712,7 +720,7 @@ pub fn device_json(conn: &rusqlite::Connection, row: &rusqlite::Row<'_>) -> rusq
         "certSerial": row.get::<_, Option<String>>("cert_serial")?,
         "certFingerprint": row.get::<_, Option<String>>("cert_fingerprint_sha256")?,
         "certNotAfter": row.get::<_, Option<i64>>("cert_not_after")?.map(rfc3339),
-        "lastSeenAt": row.get::<_, Option<i64>>("last_seen_at")?.map(rfc3339),
+        "lastSeenAt": last_seen.map(rfc3339),
         "lastIp": row.get::<_, Option<String>>("last_ip")?,
         "posture": serde_json::from_str::<Value>(&row.get::<_, String>("posture_json")?).unwrap_or_default(),
         "approvedBy": row.get::<_, Option<String>>("approved_by")?,
@@ -775,6 +783,12 @@ async fn list_devices(
         {
             continue;
         }
+        if let Some(v) = q.get("online") {
+            let want = matches!(v.as_str(), "true" | "1" | "online");
+            if item["online"].as_bool().unwrap_or(false) != want {
+                continue;
+            }
+        }
         if let Some(v) = q.get("class")
             && item["deviceClass"] != v.as_str()
         {
@@ -797,14 +811,20 @@ async fn list_devices(
         }
         if let Some(v) = q.get("q") {
             let t = v.to_lowercase();
+            let macs_text = item["macs"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
             let hay = format!(
-                "{} {} {} {} {} {}",
+                "{} {} {} {} {} {} {} {}",
                 item["displayName"].as_str().unwrap_or(""),
                 item["hostname"].as_str().unwrap_or(""),
                 item["os"].as_str().unwrap_or(""),
                 item["shortCode"].as_str().unwrap_or(""),
                 item["identity"].as_str().unwrap_or(""),
-                item["remark"].as_str().unwrap_or("")
+                item["remark"].as_str().unwrap_or(""),
+                item["id"].as_str().unwrap_or(""),
+                macs_text
             )
             .to_lowercase();
             if !hay.contains(&t) {

@@ -141,6 +141,9 @@ struct SubmitBody {
     windows_build: String,
     #[serde(default)]
     network: Value,
+    /// 物理网卡 MAC 列表（用于按硬件复用已有设备和 6 位 ID）
+    #[serde(default)]
+    macs: Vec<String>,
     #[serde(default)]
     identity: String,
     #[serde(default)]
@@ -182,7 +185,21 @@ async fn submit(
     let now = now_ms();
     let enrollment_id = uuid_v7();
     let conn = state.db.lock();
-    let tenant_id = if body.auto_approve {
+    let macs = crate::client_access::collect_request_macs(&body.macs, &body.network);
+    let existing = if body.auto_approve {
+        crate::client_access::find_existing_device_for_enroll(
+            &conn,
+            &body.device_class,
+            body.hostname.trim(),
+            &macs,
+            None,
+        )?
+    } else {
+        None
+    };
+    let tenant_id = if let Some(d) = &existing {
+        d.tenant_id.clone()
+    } else if body.auto_approve {
         crate::client_access::ensure_guest_tenant(&conn)?;
         crate::client_access::GUEST_TENANT_ID.to_string()
     } else {
@@ -208,12 +225,13 @@ async fn submit(
         "UPDATE enrollment_challenges SET used_at=?1 WHERE id=?2",
         params![now, body.challenge_id],
     )?;
+    let macs_json = serde_json::to_string(&macs).unwrap_or_else(|_| "[]".into());
     conn.execute(
         "INSERT INTO device_enrollments(
             id, tenant_id, device_class, display_name, hostname, os, os_version, arch,
             client_version, public_key_spki, audit_public_key, csr_pem, challenge_id,
-            source_ip, status, created_at, expires_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'pending',?15,?16)",
+            source_ip, status, created_at, expires_at, macs_json
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'pending',?15,?16,?17)",
         params![
             enrollment_id.clone(),
             tenant_id,
@@ -230,29 +248,114 @@ async fn submit(
             body.challenge_id,
             request_ip(&headers),
             now,
-            now + ENROLLMENT_TTL_MS
+            now + ENROLLMENT_TTL_MS,
+            macs_json
         ],
     )?;
     if body.auto_approve {
-        // 自动接入的 GuestUser：立即签发设备证书并分配全局唯一 6 位数字 ID。
-        let device_id = uuid_v7();
-        let issued = state
-            .pki
-            .issue_device_cert(&body.csr_pem, &tenant_id, &device_id)
-            .map_err(|e| ApiError::validation(e.to_string()))?;
+        // 自动接入的 GuestUser：已有相同物理网卡 MAC（或旧设备无 MAC 数据时同主机名 + 同设备类型）的活跃设备
+        // 时复用原设备与 6 位 ID，只重新签发证书；没有才新建设备并分配新的全局唯一 6 位数字 ID。
+        let network_json = serde_json::to_string(&body.network).unwrap_or_else(|_| "[]".into());
         let final_name = if body.display_name.trim().is_empty() {
             if body.hostname.trim().is_empty() { "未命名设备" } else { body.hostname.trim() }
         } else {
             body.display_name.trim()
         };
+        if let Some(d) = existing {
+            let issued = state
+                .pki
+                .issue_device_cert(&body.csr_pem, &d.tenant_id, &d.id)
+                .map_err(|e| ApiError::validation(e.to_string()))?;
+            let short_code = if d.short_code.trim().is_empty() {
+                let code = crate::client_access::allocate_short_code(&conn)?;
+                conn.execute("UPDATE devices SET short_code=?1 WHERE id=?2", params![code, d.id])?;
+                code
+            } else {
+                d.short_code.clone()
+            };
+            conn.execute(
+                "UPDATE devices SET
+                    display_name = CASE WHEN display_name='' THEN ?1 ELSE display_name END,
+                    hostname=?2, os=?3, os_version=?4, arch=?5, client_version=?6,
+                    identity = CASE WHEN ?7 <> '' THEN ?7 ELSE identity END,
+                    remark = CASE WHEN ?8 <> '' THEN ?8 ELSE remark END,
+                    network_json=?9, macs_json=?10, windows_build=?11, short_code=?12,
+                    public_key_spki=?13, audit_public_key=?14, cert_serial=?15,
+                    cert_fingerprint_sha256=?16, cert_not_after=?17, updated_at=?18
+                 WHERE id=?19",
+                params![
+                    final_name,
+                    body.hostname.trim(),
+                    body.os.trim(),
+                    body.os_version.trim(),
+                    body.arch.trim(),
+                    body.client_version.trim(),
+                    body.identity.trim(),
+                    body.remark.trim(),
+                    network_json,
+                    macs_json,
+                    body.windows_build.trim(),
+                    short_code,
+                    spki,
+                    audit_key,
+                    issued.serial,
+                    issued.fingerprint_sha256,
+                    issued.not_after_ms,
+                    now,
+                    d.id
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO device_certificates(serial, tenant_id, device_id, subject, cert_pem, fingerprint_sha256, not_before, not_after, status, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'valid',?9)",
+                params![
+                    issued.serial,
+                    d.tenant_id,
+                    d.id,
+                    format!("CN=airhand-device-{}", d.id),
+                    issued.cert_pem,
+                    issued.fingerprint_sha256,
+                    issued.not_before_ms,
+                    issued.not_after_ms,
+                    now
+                ],
+            )?;
+            let enroll_name = if d.display_name.trim().is_empty() { final_name.to_string() } else { d.display_name.clone() };
+            conn.execute(
+                "UPDATE device_enrollments SET status='approved', device_id=?1, display_name=?2,
+                    reviewed_at=?3 WHERE id=?4",
+                params![d.id, enroll_name, now, enrollment_id],
+            )?;
+            let _ = crate::meta::bump_trust_version(&conn)?;
+            let role = crate::client_access::binding_for(&conn, &d.id)?
+                .map(|b| b.role.as_str().to_string())
+                .unwrap_or_else(|| "guest_user".to_string());
+            return Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "enrollmentId": enrollment_id,
+                    "deviceId": d.id,
+                    "shortCode": short_code,
+                    "status": "approved",
+                    "role": role,
+                    "reused": true,
+                    "expiresAt": rfc3339(now + ENROLLMENT_TTL_MS),
+                })),
+            ));
+        }
+        // 没有匹配到已有设备：新建设备
+        let device_id = uuid_v7();
+        let issued = state
+            .pki
+            .issue_device_cert(&body.csr_pem, &tenant_id, &device_id)
+            .map_err(|e| ApiError::validation(e.to_string()))?;
         let short_code = crate::client_access::allocate_short_code(&conn)?;
-        let network_json = serde_json::to_string(&body.network).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "INSERT INTO devices(id, tenant_id, display_name, hostname, os, os_version, arch,
                 client_version, device_class, management_mode, status, tags_json, identity, remark,
-                network_json, windows_build, short_code, public_key_spki, audit_public_key,
+                network_json, macs_json, windows_build, short_code, public_key_spki, audit_public_key,
                 cert_serial, cert_fingerprint_sha256, cert_not_after, approved_at, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'managed','active','[]',?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?20,?20)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'managed','active','[]',?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?21)",
             params![
                 device_id,
                 tenant_id,
@@ -266,6 +369,7 @@ async fn submit(
                 body.identity.trim(),
                 body.remark.trim(),
                 network_json,
+                macs_json,
                 body.windows_build.trim(),
                 short_code,
                 spki,
@@ -305,6 +409,7 @@ async fn submit(
                 "shortCode": short_code,
                 "status": "approved",
                 "role": "guest_user",
+                "reused": false,
                 "expiresAt": rfc3339(now + ENROLLMENT_TTL_MS),
             })),
         ));
@@ -507,21 +612,22 @@ async fn approve(
     let body = parse_json(payload).unwrap_or_default();
     let conn = state.db.lock();
     let row: Option<(
-        String, String, String, String, String, String, String, String, Vec<u8>, Vec<u8>, String, String,
+        String, String, String, String, String, String, String, String, Vec<u8>, Vec<u8>, String, String, String,
     )> = conn
         .query_row(
             "SELECT tenant_id, device_class, display_name, hostname, os, os_version, arch,
-                    client_version, public_key_spki, audit_public_key, csr_pem, status
+                    client_version, public_key_spki, audit_public_key, csr_pem, status,
+                    COALESCE(macs_json,'[]')
              FROM device_enrollments WHERE id=?1",
             [&id],
             |r| {
                 Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
                 ))
             },
         )
         .optional()?;
-    let Some((tenant_id, device_class, display_name, hostname, os, os_version, arch, client_version, spki, audit_key, csr_pem, status)) = row else {
+    let Some((tenant_id, device_class, display_name, hostname, os, os_version, arch, client_version, spki, audit_key, csr_pem, status, macs_raw)) = row else {
         return Err(ApiError::not_found("enrollment not found"));
     };
     if tenant_id != actor.tenant_id {
@@ -534,6 +640,14 @@ async fn approve(
     if !valid_device_class(&device_class) {
         return Err(ApiError::validation("invalid deviceClass"));
     }
+    let macs = crate::client_access::macs_from_json(&macs_raw);
+    let existing = crate::client_access::find_existing_device_for_enroll(
+        &conn,
+        &device_class,
+        hostname.trim(),
+        &macs,
+        Some(&tenant_id),
+    )?;
     if let Some(mode) = &body.management_mode
         && !matches!(mode.as_str(), "managed" | "byod")
     {
@@ -563,11 +677,6 @@ async fn approve(
             return Err(ApiError::validation("unknown owner user"));
         }
     }
-    let device_id = uuid_v7();
-    let issued = state
-        .pki
-        .issue_device_cert(&csr_pem, &tenant_id, &device_id)
-        .map_err(|e| ApiError::validation(e.to_string()))?;
     let now = now_ms();
     let final_name = body
         .display_name
@@ -576,13 +685,107 @@ async fn approve(
         .unwrap_or_else(|| if display_name.is_empty() { hostname.clone() } else { display_name.clone() });
     let tags = body.tags.unwrap_or_default();
     let mode = body.management_mode.unwrap_or_else(|| "managed".into());
+    let macs_json = serde_json::to_string(&macs).unwrap_or_else(|_| "[]".into());
+    if let Some(d) = existing {
+        let device_id = d.id;
+        let issued = state
+            .pki
+            .issue_device_cert(&csr_pem, &tenant_id, &device_id)
+            .map_err(|e| ApiError::validation(e.to_string()))?;
+        let short_code = if d.short_code.trim().is_empty() {
+            let code = crate::client_access::allocate_short_code(&conn)?;
+            conn.execute("UPDATE devices SET short_code=?1 WHERE id=?2", params![code, device_id])?;
+            code
+        } else {
+            d.short_code.clone()
+        };
+        conn.execute(
+            "UPDATE devices SET display_name=?1, hostname=?2, os=?3, os_version=?4, arch=?5,
+                client_version=?6, device_class=?7, management_mode=?8, group_id=?9, owner_user_id=?10,
+                tags_json=?11, macs_json=COALESCE(?12, macs_json), short_code=?13,
+                public_key_spki=?14, audit_public_key=?15, cert_serial=?16,
+                cert_fingerprint_sha256=?17, cert_not_after=?18, approved_by=?19, approved_at=?20,
+                updated_at=?20
+             WHERE id=?21",
+            params![
+                final_name.trim(),
+                hostname,
+                os,
+                os_version,
+                arch,
+                client_version,
+                device_class,
+                mode,
+                body.group_id,
+                body.owner_user_id,
+                serde_json::to_string(&tags)?,
+                macs_json,
+                short_code,
+                spki,
+                audit_key,
+                issued.serial,
+                issued.fingerprint_sha256,
+                issued.not_after_ms,
+                actor.user_id,
+                now,
+                device_id
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO device_certificates(serial, tenant_id, device_id, subject, cert_pem, fingerprint_sha256, not_before, not_after, status, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'valid',?9)",
+            params![
+                issued.serial,
+                tenant_id,
+                device_id,
+                format!("CN=airhand-device-{device_id}"),
+                issued.cert_pem,
+                issued.fingerprint_sha256,
+                issued.not_before_ms,
+                issued.not_after_ms,
+                now
+            ],
+        )?;
+        conn.execute(
+            "UPDATE device_enrollments SET status='approved', device_id=?1, display_name=?2, device_class=?3,
+                group_id=?4, owner_user_id=?5, reviewed_by=?6, reviewed_at=?7
+             WHERE id=?8",
+            params![
+                device_id,
+                final_name.trim(),
+                device_class,
+                body.group_id,
+                body.owner_user_id,
+                actor.user_id,
+                now,
+                id
+            ],
+        )?;
+        let _ = crate::meta::bump_trust_version(&conn)?;
+        record_admin_audit(&conn, &actor, "admin.enrollment_approved", Some(&id), "success", json!({"deviceId": device_id, "reused": true}))?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({
+                "deviceId": device_id,
+                "shortCode": short_code,
+                "certificateSerial": issued.serial,
+                "status": "approved",
+                "reused": true
+            })),
+        ));
+    }
+    let device_id = uuid_v7();
+    let issued = state
+        .pki
+        .issue_device_cert(&csr_pem, &tenant_id, &device_id)
+        .map_err(|e| ApiError::validation(e.to_string()))?;
     let short_code = crate::client_access::allocate_short_code(&conn)?;
     conn.execute(
         "INSERT INTO devices(id, tenant_id, display_name, hostname, os, os_version, arch, client_version,
-            device_class, management_mode, status, group_id, owner_user_id, tags_json,
+            device_class, management_mode, status, group_id, owner_user_id, tags_json, macs_json,
             short_code, public_key_spki, audit_public_key, cert_serial, cert_fingerprint_sha256, cert_not_after,
             approved_by, approved_at, created_at, updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'active',?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?21,?21)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'active',?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?22,?22)",
         params![
             device_id,
             tenant_id,
@@ -597,6 +800,7 @@ async fn approve(
             body.group_id,
             body.owner_user_id,
             serde_json::to_string(&tags)?,
+            macs_json,
             short_code,
             spki,
             audit_key,
@@ -638,13 +842,15 @@ async fn approve(
         ],
     )?;
     let _ = crate::meta::bump_trust_version(&conn)?;
-    record_admin_audit(&conn, &actor, "admin.enrollment_approved", Some(&id), "success", json!({"deviceId": device_id}))?;
+    record_admin_audit(&conn, &actor, "admin.enrollment_approved", Some(&id), "success", json!({"deviceId": device_id, "reused": false}))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "deviceId": device_id,
+            "shortCode": short_code,
             "certificateSerial": issued.serial,
-            "status": "approved"
+            "status": "approved",
+            "reused": false
         })),
     ))
 }

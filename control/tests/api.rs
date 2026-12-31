@@ -2806,7 +2806,15 @@ async fn agent_step_up_disabled_switch_and_permissions() {
     let _ = (uid, hdrs);
 }
 
-async fn auto_enroll(ctx: &Ctx, class: &str, name: &str, identity: &str, remark: &str) -> (String, String, String) {
+async fn auto_enroll_mac(
+    ctx: &Ctx,
+    class: &str,
+    hostname: &str,
+    display_name: &str,
+    identity: &str,
+    remark: &str,
+    macs: &[&str],
+) -> (String, String, String, Value) {
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let params = CertificateParams::new(Vec::<String>::new()).unwrap();
     let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
@@ -2814,19 +2822,21 @@ async fn auto_enroll(ctx: &Ctx, class: &str, name: &str, identity: &str, remark:
     let audit_doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let audit_pkcs8 = audit_doc.as_ref().to_vec();
     let audit_pub = Ed25519KeyPair::from_pkcs8(&audit_pkcs8).unwrap().public_key().as_ref().to_vec();
+    let macs: Vec<String> = macs.iter().map(|m| (*m).to_string()).collect();
     let base = json!({
         "publicKeySpki": b64(&spki),
         "auditPublicKey": b64(&audit_pub),
         "deviceClass": class,
-        "hostname": name,
+        "hostname": hostname,
         "os": "Windows 11",
         "osVersion": "10.0.26100",
         "arch": "x86_64",
         "clientVersion": "0.5.8",
-        "displayName": name,
+        "displayName": display_name,
         "autoApprove": true,
         "identity": identity,
         "remark": remark,
+        "macs": macs,
     });
     let (status, _, text, ch) = call(&ctx.app, "POST", "/api/v1/enrollments/challenge", &[], Some(base.clone())).await;
     assert_eq!(status, StatusCode::CREATED, "challenge failed: {text}");
@@ -2860,7 +2870,104 @@ async fn auto_enroll(ctx: &Ctx, class: &str, name: &str, identity: &str, remark:
     let cert_pem = polled["certificatePem"].as_str().unwrap().to_string();
     let device_id = polled["deviceId"].as_str().unwrap().to_string();
     let _ = nonce;
+    (device_id, cert_pem, short_code, submitted)
+}
+
+async fn auto_enroll(ctx: &Ctx, class: &str, name: &str, identity: &str, remark: &str) -> (String, String, String) {
+    let (device_id, cert_pem, short_code, _) =
+        auto_enroll_mac(ctx, class, name, name, identity, remark, &[]).await;
     (device_id, cert_pem, short_code)
+}
+
+/// 同一物理网卡 MAC + 主机名重复接入必须复用原设备与 6 位 ID；换 MAC 才是新设备；
+/// 管理端设备列表返回在线状态并支持按在线/离线筛选。
+#[tokio::test]
+async fn auto_enroll_reuses_device_by_mac_and_hostname() {
+    let ctx = setup().await;
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+
+    let (id1, cert1, code1, first) =
+        auto_enroll_mac(&ctx, "host", "DESKTOP-MAC", "mac-pc", "前台电脑", "", &[mac_a]).await;
+    assert_eq!(first["reused"], false);
+
+    // 同一 MAC + 主机名重新接入（客户端丢了本地配置）：得到原设备 ID 和原 6 位 ID，旧证书被替换
+    let (id2, cert2, code2, second) =
+        auto_enroll_mac(&ctx, "host", "DESKTOP-MAC", "mac-pc", "前台电脑", "", &[mac_a]).await;
+    assert_eq!(second["reused"], true);
+    assert_eq!(id2, id1);
+    assert_eq!(code2, code1);
+    let (status, _, _, _) = call_with_cert(&ctx.app, "GET", "/api/v1/client/me", &[], None, Some(&cert1)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "re-enrollment must replace the old certificate");
+    let (status, _, text, me2) = call_with_cert(&ctx.app, "GET", "/api/v1/client/me", &[], None, Some(&cert2)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(me2["deviceId"], id1.as_str());
+    assert_eq!(me2["shortCode"], code1.as_str());
+
+    // 同一主机名但换了物理网卡 MAC：视为新设备，分配新 6 位 ID
+    let (id3, _cert3, code3, third) =
+        auto_enroll_mac(&ctx, "host", "DESKTOP-MAC", "mac-pc", "前台电脑", "", &[mac_b]).await;
+    assert_eq!(third["reused"], false);
+    assert_ne!(id3, id1);
+    assert_ne!(code3, code1);
+
+    // 改了主机名但物理网卡 MAC 不变（小写/横线格式也识别）：复用原设备
+    let (id4, cert4, code4, fourth) =
+        auto_enroll_mac(&ctx, "host", "DESKTOP-RENAMED", "mac-pc", "", "", &["aa-bb-cc-dd-ee-01"]).await;
+    assert_eq!(fourth["reused"], true);
+    assert_eq!(id4, id1);
+    assert_eq!(code4, code1);
+
+    // 没有 MAC 的老客户端：退回按主机名匹配
+    let (id5, cert5, code5, _) = auto_enroll_mac(&ctx, "host", "LEGACY-HOST", "legacy", "", "", &[]).await;
+    let (id6, _cert6, code6, sixth) = auto_enroll_mac(&ctx, "host", "LEGACY-HOST", "legacy", "", "", &[]).await;
+    assert_eq!(sixth["reused"], true);
+    assert_eq!(id6, id5);
+    assert_eq!(code6, code5);
+    let _ = cert4;
+
+    // 管理端设备列表：初始上报前离线，上报后在线，并带出物理网卡 MAC
+    let (status, _, text, list) = call(&ctx.app, "GET", "/api/v1/devices", &ctx.admin_headers(), None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let items = list["items"].as_array().unwrap();
+    let find = |code: &str| {
+        items
+            .iter()
+            .find(|d| d["shortCode"] == code)
+            .unwrap_or_else(|| panic!("device {code} not found"))
+    };
+    let mac_device = find(&code4);
+    assert_eq!(mac_device["online"], false);
+    assert_eq!(mac_device["macs"][0], mac_a);
+    let (status, _, text, reported) = call_with_cert(
+        &ctx.app,
+        "POST",
+        "/api/v1/client/report",
+        &[],
+        Some(json!({
+            "hostname": "DESKTOP-RENAMED",
+            "macs": [mac_a],
+            "network": [{"name": "以太网", "mac": mac_a}],
+        })),
+        Some(&cert4),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(reported["online"], true);
+    assert_eq!(reported["shortCode"], code4.as_str());
+    let (status, _, _, online_list) =
+        call(&ctx.app, "GET", "/api/v1/devices?online=true", &ctx.admin_headers(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let online_items = online_list["items"].as_array().unwrap();
+    assert!(online_items.iter().any(|d| d["shortCode"] == code4));
+    let (status, _, _, offline_list) =
+        call(&ctx.app, "GET", "/api/v1/devices?online=false", &ctx.admin_headers(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!offline_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["shortCode"] == code4));
+    let _ = (cert5, code2, code3, code5);
 }
 
 async fn create_token(ctx: &Ctx, name: &str, role: &str, identity: &str, remark: &str) -> (String, String) {
