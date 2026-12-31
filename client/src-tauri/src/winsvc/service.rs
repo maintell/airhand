@@ -17,10 +17,12 @@ use tracing::{error, info, warn};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0,
 };
+use windows::Win32::Security::Authentication::Identity::SendSAS;
 use windows::Win32::Security::{
     DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
     TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+    TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TokenImpersonation, TokenPrimary,
+    TokenSessionId,
 };
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Services::{
@@ -34,8 +36,8 @@ use windows::Win32::System::Services::{
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW,
     GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcessToken,
-    PROCESS_INFORMATION, STARTUPINFOW, SetEvent, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    PROCESS_INFORMATION, STARTUPINFOW, SetEvent, SetThreadToken, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -184,6 +186,8 @@ struct Agent {
     process: Owned,
     /// 通知它退出的事件（被控端继承了这个句柄）
     stop: Owned,
+    /// 被控端请求发送 Ctrl+Alt+Del（自动重置，被控端继承了这个句柄）
+    sas: Owned,
     session: u32,
     started: Instant,
 }
@@ -203,6 +207,41 @@ impl Agent {
                 WaitForSingleObject(self.process.0, 2000);
             }
         }
+    }
+}
+
+/// 服务进程（会话 0，SCM 启动的服务）模拟被控端进程的令牌调用 SendSAS：
+/// 模拟的是被控端所在的会话（控制台会话），Windows 只接受服务身份/策略允许的软件 SAS。
+fn send_sas(agent: &Agent) {
+    unsafe {
+        let mut token = HANDLE::default();
+        if let Err(e) =
+            OpenProcessToken(agent.process.0, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token)
+        {
+            warn!(session = agent.session, "SAS: OpenProcessToken failed: {e}");
+            return;
+        }
+        let token = Owned(token);
+        let mut imp = HANDLE::default();
+        if let Err(e) = DuplicateTokenEx(
+            token.0,
+            TOKEN_IMPERSONATE | TOKEN_QUERY,
+            None,
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut imp,
+        ) {
+            warn!(session = agent.session, "SAS: DuplicateTokenEx failed: {e}");
+            return;
+        }
+        let imp = Owned(imp);
+        if let Err(e) = SetThreadToken(None, Some(imp.0)) {
+            warn!(session = agent.session, "SAS: SetThreadToken failed: {e}");
+            return;
+        }
+        SendSAS(false);
+        let _ = SetThreadToken(None, None);
+        info!(session = agent.session, "sent Ctrl+Alt+Del (SAS)");
     }
 }
 
@@ -269,6 +308,11 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
         if r == WAIT_OBJECT_0 {
             break;
         }
+        if let Some(a) = &agent
+            && unsafe { WaitForSingleObject(a.sas.0, 0) } == WAIT_OBJECT_0
+        {
+            send_sas(a);
+        }
     }
     if let Some(a) = agent {
         info!("stopping the host");
@@ -318,14 +362,19 @@ fn spawn_agent(session: u32) -> Result<Agent> {
         };
         let stop =
             Owned(CreateEventW(Some(&sa), true, false, PCWSTR::null()).context("CreateEvent")?);
+        // Ctrl+Alt+Del：被控端 SetEvent，服务线程醒来后模拟它的令牌调用 SendSAS
+        let sas = Owned(
+            CreateEventW(Some(&sa), false, false, PCWSTR::null()).context("CreateEvent(sas)")?,
+        );
 
         let exe = std::env::current_exe()?;
         let dir = exe.parent().context("no parent directory")?.to_path_buf();
         let mut cmd: Vec<u16> = format!(
-            "\"{}\" --agent --stop-event {} --parent {}",
+            "\"{}\" --agent --stop-event {} --parent {} --sas-event {}",
             exe.display(),
             stop.0.0 as usize,
-            GetCurrentProcessId()
+            GetCurrentProcessId(),
+            sas.0.0 as usize
         )
         .encode_utf16()
         .chain([0])
@@ -355,6 +404,7 @@ fn spawn_agent(session: u32) -> Result<Agent> {
         Ok(Agent {
             process: Owned(pi.hProcess),
             stop,
+            sas,
             session,
             started: Instant::now(),
         })

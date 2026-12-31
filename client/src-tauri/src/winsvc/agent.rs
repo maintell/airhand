@@ -48,6 +48,11 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
+    // 服务给的 SAS 请求事件：Ctrl+Alt+Del 要由真正的服务进程（会话 0）模拟本会话令牌后发 SAS
+    if let Some(h) = arg(args, "--sas-event").and_then(|v| v.parse::<usize>().ok()) {
+        crate::host::set_sas_event(h);
+    }
+
     // 服务给的退出事件、服务进程本身：任何一个有信号就退出。HANDLE 不能跨线程，传值给等待线程。
     let mut handles = Vec::new();
     if let Some(h) = arg(args, "--stop-event").and_then(|v| v.parse::<usize>().ok()) {

@@ -29,7 +29,7 @@ use airhand_proto::session::{DisplayInfo, InputEvent};
 pub(crate) use macos::{INJECTED, modifier_mask};
 pub use thread::InjectorThread;
 #[cfg(windows)]
-pub(crate) use windows::{INJECTED, usb_ready};
+pub(crate) use windows::{INJECTED, set_sas_event, usb_ready};
 
 pub struct Injector {
     #[cfg(windows)]

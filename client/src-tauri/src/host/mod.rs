@@ -144,6 +144,12 @@ fn usb_keyboard_mouse() -> bool {
     *USB_KEYBOARD_MOUSE.lock().unwrap()
 }
 
+/// 系统服务传给 `--agent` 的 SAS 请求事件（见 `input::windows::send_sas`）
+#[cfg(windows)]
+pub(crate) fn set_sas_event(handle: usize) {
+    input::set_sas_event(handle);
+}
+
 #[cfg(windows)]
 pub(crate) fn set_usb_keyboard_mouse(hub: &StatusHub, on: bool) {
     // 多个托盘可以同时修改：按保存顺序更新偏好和界面。

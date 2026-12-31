@@ -9,6 +9,7 @@ mod window;
 pub(super) use window::WindowInput;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use windows::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
@@ -345,10 +346,23 @@ fn held_modifier(own: &HashSet<Control>, codes: [&str; 2]) -> Option<Control> {
         .find(|key| own.contains(key))
 }
 
-/// 模拟 Ctrl+Alt+Del（安全注意序列）。SendInput 的 Ctrl+Alt+Del 会被 Windows 丢掉，
-/// 只有 SendSAS 有效：安装版被控端以 SYSTEM 身份运行，先启用 SeTcbPrivilege 再调用；
-/// 非 SYSTEM 的调试构建或组策略禁用软件 SAS 时不生效（SendSAS 没有返回值可判断）。
+/// 服务传给 `--agent` 的 SAS 请求事件句柄（0：不是由服务启动的）。只有真正的服务进程
+/// （会话 0）在模拟目标会话令牌后调用 SendSAS 才能模拟 Ctrl+Alt+Del；会话 1 里的被控端
+/// 自己调用会被 Windows 静默丢弃，所以只负责 SetEvent 通知服务。
+static SAS_EVENT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_sas_event(handle: usize) {
+    SAS_EVENT.store(handle, Ordering::Release);
+}
+
+/// 模拟 Ctrl+Alt+Del（安全注意序列）。SendInput 的 Ctrl+Alt+Del 会被 Windows 丢掉：
+/// 安装版由系统服务（真正的服务进程）模拟本会话的令牌再调用 SendSAS；
+/// 手动运行的调试构建退回到直接调用（通常没有服务/uiAccess 身份，不会生效）。
 fn send_sas() {
+    let handle = SAS_EVENT.load(Ordering::Acquire);
+    if handle != 0 && unsafe { SetEvent(HANDLE(handle as *mut core::ffi::c_void)) }.is_ok() {
+        return;
+    }
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| unsafe {
         let mut token = HANDLE::default();
