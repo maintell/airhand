@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use airhand_proto::access::SCOPE_NAMES;
+use airhand_proto::access::{SCOPE_NAMES, is_agent_session};
 use airhand_proto::signal::{ClientMsg, ServerMsg};
 use tokio::sync::{mpsc, oneshot};
 
@@ -139,13 +139,14 @@ impl PermitState {
         target_device_id: [u8; 16],
         grant_public_key: [u8; 32],
         granted_scopes: u64,
+        grant_flags: u8,
     ) -> Self {
         Self {
             broker,
             session_id,
             target_device_id,
             grant_public_key,
-            agent_session: granted_scopes & agent_scope_mask() != 0,
+            agent_session: is_agent_session(granted_scopes, grant_flags),
             controller_user_id: [0u8; 16],
             grant_id: [0u8; 16],
             audit: None,
@@ -335,6 +336,11 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000_000;
 
+    fn agent_flags() -> u8 {
+        airhand_proto::access::GRANT_FLAG_SESSION_KIND
+            | airhand_proto::access::GRANT_FLAG_AGENT_SESSION
+    }
+
     fn keypair() -> (Ed25519KeyPair, [u8; 32]) {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -460,7 +466,7 @@ mod tests {
     fn agent_gate_blocks_risky_primitives_without_permit() {
         let (tx, _rx) = mpsc::channel(4);
         let broker = std::sync::Arc::new(PermitBroker::new(tx));
-        let mut state = PermitState::new(broker, 7, [3u8; 16], [0u8; 32], agent_scope_mask());
+        let mut state = PermitState::new(broker, 7, [3u8; 16], [0u8; 32], agent_scope_mask(), agent_flags());
         let input = Request::Input(vec![]);
         let clip = Request::Clipboard("x".into());
         let open = terminal_open();
@@ -475,9 +481,34 @@ mod tests {
         // 非高风险 / 非 Agent 会话放行
         assert!(state.allows(&Request::Settings(Default::default()), NOW));
         assert!(state.allows(&Request::Terminal(TermRequest::Ack { id: 1, offset: 0 }), NOW));
-        let mut plain = PermitState::new(state.broker.clone(), 7, [3u8; 16], [0u8; 32], 0);
+        let mut plain = PermitState::new(state.broker.clone(), 7, [3u8; 16], [0u8; 32], 0, 0);
         assert!(plain.allows(&input, NOW));
         assert!(plain.allows(&open, NOW));
+    }
+
+    /// 交互控制默认请求 ALL_SCOPES（含 agent.*），但新控制面会明确标成非 Agent 会话：
+    /// 不能因为 scope 位图里有 agent.* 就丢掉人的输入/剪贴板/终端操作。
+    #[test]
+    fn interactive_session_with_all_scopes_is_not_an_agent_session() {
+        let (tx, _rx) = mpsc::channel(4);
+        let broker = std::sync::Arc::new(PermitBroker::new(tx));
+        let mut state = PermitState::new(
+            broker.clone(),
+            7,
+            [3u8; 16],
+            [0u8; 32],
+            airhand_proto::access::ALL_SCOPES,
+            airhand_proto::access::GRANT_FLAG_SESSION_KIND,
+        );
+        assert!(!state.agent_session);
+        assert!(state.allows(&Request::Input(vec![]), NOW));
+        assert!(state.allows(&Request::Clipboard("x".into()), NOW));
+        let open = terminal_open();
+        assert!(state.allows(&open, NOW));
+        // 没有类型标志的旧票据仍按授权 scope 判断，Agent 会话保持门禁
+        let mut legacy = PermitState::new(broker, 7, [3u8; 16], [0u8; 32], agent_scope_mask(), 0);
+        assert!(legacy.agent_session);
+        assert!(!legacy.allows(&Request::Input(vec![]), NOW));
     }
 
     #[tokio::test]
@@ -485,7 +516,7 @@ mod tests {
         let (kp, pubkey) = keypair();
         let (tx, mut rx) = mpsc::channel(8);
         let broker = std::sync::Arc::new(PermitBroker::new(tx));
-        let mut state = PermitState::new(broker.clone(), 7, [3u8; 16], pubkey, agent_scope_mask());
+        let mut state = PermitState::new(broker.clone(), 7, [3u8; 16], pubkey, agent_scope_mask(), agent_flags());
 
         // 25 个远程工具 → scope + 对应被控端原语（screen 工具只做许可校验，不落原语门禁）
         let tools: &[(&str, &str, &str)] = &[
@@ -550,7 +581,7 @@ mod tests {
         use airhand_proto::access::{AuditEvent, AuditEventBody};
         let (tx, mut rx) = mpsc::channel(8);
         let broker = std::sync::Arc::new(PermitBroker::new(tx.clone()));
-        let mut state = PermitState::new(broker, 7, [3u8; 16], [0u8; 32], agent_scope_mask());
+        let mut state = PermitState::new(broker, 7, [3u8; 16], [0u8; 32], agent_scope_mask(), agent_flags());
         let chain = std::sync::Arc::new(AuditChain::new([1u8; 16], [2u8; 16], [7u8; 32]).unwrap());
         let pubkey = chain.public_key();
         state.attach_audit([4u8; 16], [8u8; 16], chain, tx);
@@ -592,7 +623,7 @@ mod tests {
         let (kp, pubkey) = keypair();
         let (tx, mut rx) = mpsc::channel(8);
         let broker = std::sync::Arc::new(PermitBroker::new(tx));
-        let mut state = PermitState::new(broker.clone(), 7, [3u8; 16], pubkey, agent_scope_mask());
+        let mut state = PermitState::new(broker.clone(), 7, [3u8; 16], pubkey, agent_scope_mask(), agent_flags());
         let idx = scope_index("agent.exec").unwrap();
         let digest = [5u8; 32];
 

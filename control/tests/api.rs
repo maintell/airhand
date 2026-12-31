@@ -3027,6 +3027,73 @@ async fn web_console_is_system_admin_and_can_manage_all_devices() {
     assert_eq!(web_dev["roleLabel"], "SystemAdmin");
 }
 
+/// 交互控制默认请求 ALL_SCOPES（含 agent.*）：票据必须标成非 Agent 会话，且只授予交互 scope；
+/// Agent 工具会话（只请求 agent.*）才带 Agent 标志。
+#[tokio::test]
+async fn session_grant_marks_agent_sessions_explicitly() {
+    let ctx = setup().await;
+    let (host_id, _host_cert, _host_code, _) =
+        auto_enroll_mac(&ctx, "host", "TARGET-HOST", "target-host", "", "", &["AA:BB:CC:DD:EE:11"]).await;
+    let (web_id, _web_cert, _web_code, _) =
+        auto_enroll_mac(&ctx, "web", "web-console", "web-console", "网页控制台", "管理端 Web", &["AA:BB:CC:DD:EE:22"]).await;
+    let guest_tenant_id = "00000000-0000-7000-8000-000000000001";
+    let host_id = host_id.clone();
+    let admin_id = ctx.admin_id.clone();
+    let internal = ctx.internal.clone();
+    let authorize = |session_id: u64, scopes: Vec<&'static str>| {
+        let host_id = host_id.clone();
+        let admin_id = admin_id.clone();
+        let web_id = web_id.clone();
+        let internal = internal.clone();
+        async move {
+            let (status, _, text, allow) = call(
+                &internal,
+                "POST",
+                "/internal/v1/authorize/session",
+                &[],
+                Some(json!({
+                    "tenantId": guest_tenant_id,
+                    "sessionId": session_id,
+                    "controllerDeviceId": web_id,
+                    "controllerUserId": admin_id,
+                    "targetDeviceId": host_id,
+                    "requestedScopes": scopes,
+                    "sourceIp": "10.0.0.5"
+                })),
+            ).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert_eq!(allow["decision"], "allow", "{text}");
+            allow
+        }
+    };
+
+    // 交互控制：请求 ALL_SCOPES（默认值），授予的只有交互 scope，票据明确不是 Agent 会话
+    let allow = authorize(9101, scope_names(airhand_proto::access::ALL_SCOPES)).await;
+    assert_eq!(allow["scopes"], json!(scope_names(airhand_proto::access::INTERACTIVE_SCOPE_MASK)));
+    let ticket_bytes = base64::engine::general_purpose::STANDARD
+        .decode(allow["grantTicket"].as_str().unwrap())
+        .unwrap();
+    let ticket: GrantTicket = minicbor::decode(&ticket_bytes).unwrap();
+    let claims = ctx.state.pki.verify_grant(&ticket).unwrap();
+    assert_eq!(claims.scopes, airhand_proto::access::INTERACTIVE_SCOPE_MASK);
+    assert_ne!(claims.flags & airhand_proto::access::GRANT_FLAG_SESSION_KIND, 0);
+    assert_eq!(claims.flags & airhand_proto::access::GRANT_FLAG_AGENT_SESSION, 0);
+    assert!(!airhand_proto::access::is_agent_session(claims.scopes, claims.flags));
+
+    // Agent 工具会话：只请求 agent.*，带 Agent 标志
+    let allow = authorize(9102, scope_names(airhand_proto::access::AGENT_SCOPE_MASK)).await;
+    assert_eq!(allow["scopes"], json!(scope_names(airhand_proto::access::AGENT_SCOPE_MASK)));
+    let ticket_bytes = base64::engine::general_purpose::STANDARD
+        .decode(allow["grantTicket"].as_str().unwrap())
+        .unwrap();
+    let ticket: GrantTicket = minicbor::decode(&ticket_bytes).unwrap();
+    let claims = ctx.state.pki.verify_grant(&ticket).unwrap();
+    assert_eq!(claims.scopes, airhand_proto::access::AGENT_SCOPE_MASK);
+    assert_ne!(claims.flags & airhand_proto::access::GRANT_FLAG_SESSION_KIND, 0);
+    assert_ne!(claims.flags & airhand_proto::access::GRANT_FLAG_AGENT_SESSION, 0);
+    assert!(airhand_proto::access::is_agent_session(claims.scopes, claims.flags));
+}
+
 async fn create_token(ctx: &Ctx, name: &str, role: &str, identity: &str, remark: &str) -> (String, String) {
     let (status, _, text, v) = call(
         &ctx.app,

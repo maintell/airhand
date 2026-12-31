@@ -32,6 +32,17 @@ pub const SCOPE_NAMES: &[(&str, u64)] = &[
 /// 所有合法位；未知/保留位（18..63）不允许。
 pub const ALL_SCOPES: u64 = (1 << 18) - 1;
 
+/// Agent 工具会话使用的 scope（agent.screen .. agent.exec，位 12..17）。
+pub const AGENT_SCOPE_MASK: u64 = 0x3F_000;
+/// 交互式远程控制使用的 scope（screen.view .. power.control，位 0..11）。
+pub const INTERACTIVE_SCOPE_MASK: u64 = ALL_SCOPES & !AGENT_SCOPE_MASK;
+
+/// 请求的 scope 只有 Agent 位（没有交互控制位）时是 Agent 会话；
+/// 交互客户端默认请求 ALL_SCOPES（含 agent.*），不能因此被当成 Agent 会话。
+pub fn is_agent_only_scopes(bits: u64) -> bool {
+    bits != 0 && bits & !AGENT_SCOPE_MASK == 0
+}
+
 pub fn scope_bit(name: &str) -> Option<u64> {
     SCOPE_NAMES
         .iter()
@@ -191,6 +202,20 @@ impl GrantTicket {
 
 pub const GRANT_FLAG_FORCE_RELAY: u8 = 1 << 0;
 pub const GRANT_FLAG_HOST_CONSENT: u8 = 1 << 1;
+/// Agent 会话（高风险原语必须逐次申请 PermitToken）。
+pub const GRANT_FLAG_AGENT_SESSION: u8 = 1 << 2;
+/// 控制面明确标出了会话类型（配合 [`GRANT_FLAG_AGENT_SESSION`]）；旧票据没有这一位。
+pub const GRANT_FLAG_SESSION_KIND: u8 = 1 << 3;
+
+/// 会话是否按 Agent 会话做许可门禁。新控制面用票据里的显式标志；
+/// 没有标志的旧票据仍按"授权 scope 中含 agent.*"判断。
+pub fn is_agent_session(scopes: u64, flags: u8) -> bool {
+    if flags & GRANT_FLAG_SESSION_KIND != 0 {
+        flags & GRANT_FLAG_AGENT_SESSION != 0
+    } else {
+        scopes & AGENT_SCOPE_MASK != 0
+    }
+}
 
 // ───────────────────────────── PermitToken ─────────────────────────────
 

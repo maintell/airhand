@@ -1,8 +1,8 @@
 //! 授权票据与动作许可的签发/编码辅助。
 
 use airhand_proto::access::{
-    GRANT_FLAG_FORCE_RELAY, GRANT_FLAG_HOST_CONSENT, GrantClaims, GrantTicket, PermitClaims,
-    PermitToken,
+    GRANT_FLAG_AGENT_SESSION, GRANT_FLAG_FORCE_RELAY, GRANT_FLAG_HOST_CONSENT,
+    GRANT_FLAG_SESSION_KIND, GrantClaims, GrantTicket, PermitClaims, PermitToken,
 };
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
@@ -27,6 +27,8 @@ pub struct GrantParams<'a> {
     pub scopes: u64,
     pub force_relay: bool,
     pub host_consent_required: bool,
+    /// 控制面按请求 scope 判定的 Agent 工具会话；交互控制（含默认请求 ALL_SCOPES）必须为 false。
+    pub agent_session: bool,
     pub issued_at_ms: i64,
     pub connect_deadline_ms: i64,
     pub expires_at_ms: i64,
@@ -39,12 +41,15 @@ pub fn issue_session_grant(
     p: GrantParams<'_>,
 ) -> Result<SessionGrantIssued> {
     let grant_id = crate::ids::uuid_v7();
-    let mut flags = 0u8;
+    let mut flags = GRANT_FLAG_SESSION_KIND;
     if p.force_relay {
         flags |= GRANT_FLAG_FORCE_RELAY;
     }
     if p.host_consent_required {
         flags |= GRANT_FLAG_HOST_CONSENT;
+    }
+    if p.agent_session {
+        flags |= GRANT_FLAG_AGENT_SESSION;
     }
     let claims = GrantClaims {
         version: 1,

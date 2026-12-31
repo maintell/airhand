@@ -426,6 +426,7 @@ where
     let grant_public_key = inc.grant_public_key;
     let target_device_id = inc.target_device_id;
     let grant_scopes = inc.grant_scopes;
+    let grant_flags = inc.grant_flags;
     let mut kick = inc.kick.clone();
     let (mut io, mut admitted) = match HostStreams::open(&inc, video_queue, audio_queue, gate).await
     {
@@ -492,6 +493,7 @@ where
         target_device_id,
         grant_public_key,
         grant_scopes,
+        grant_flags,
     );
     if let Some(audit) = inc.audit.clone() {
         permits.attach_audit(inc.controller_user_id, inc.grant_id, audit, permit_broker.sender());
@@ -825,6 +827,7 @@ mod tests {
                 [0u8; 16],
                 [0u8; 32],
                 0,
+                0,
             );
             drive(
                 7,
@@ -925,10 +928,16 @@ mod tests {
                 );
             }
         });
+        let flags = if airhand_proto::access::is_agent_only_scopes(grant_scopes) {
+            airhand_proto::access::GRANT_FLAG_SESSION_KIND
+                | airhand_proto::access::GRANT_FLAG_AGENT_SESSION
+        } else {
+            airhand_proto::access::GRANT_FLAG_SESSION_KIND
+        };
         let task = tokio::spawn(async move {
             let _bulk = _bulk;
             let mut writer = Writer(OwnedTask(tokio::spawn(std::future::pending())));
-            let mut permits = PermitState::new(broker, 7, [0u8; 16], pubkey, grant_scopes);
+            let mut permits = PermitState::new(broker, 7, [0u8; 16], pubkey, grant_scopes, flags);
             drive(
                 7,
                 &intro,
@@ -1177,6 +1186,7 @@ mod tests {
             permit: Arc::new(super::super::permit::PermitBroker::new(mpsc::channel(1).0)),
             grant_public_key: [0u8; 32],
             grant_scopes: 0,
+            grant_flags: 0,
             target_device_id,
             controller_user_id: [0u8; 16],
             audit: None,

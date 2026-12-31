@@ -399,6 +399,7 @@ async fn authorize_session(
             scopes: requested_bits,
             force_relay,
             host_consent_required: decision.requires_host_consent,
+            agent_session: airhand_proto::access::is_agent_only_scopes(requested_bits),
             issued_at_ms: now,
             connect_deadline_ms: connect_deadline,
             expires_at_ms: expires_at,
@@ -451,6 +452,18 @@ fn authorize_session_with_binding(
     let Some((t_status, t_tenant, t_class)) = target else {
         return Ok(deny("deny", "policy_denied", "target device not found"));
     };
+    let requested_bits = names_to_bits(&b.requested_scopes)?;
+    let agent_session = airhand_proto::access::is_agent_only_scopes(requested_bits);
+    // 交互式控制只授予交互 scope：浏览器/桌面客户端默认请求 ALL_SCOPES，不能把 agent.*
+    // 一起带上，否则被控端（尤其旧版本）会把人工控制的会话当成 Agent 会话丢掉输入。
+    let granted_bits = if agent_session {
+        requested_bits
+    } else {
+        requested_bits & airhand_proto::access::INTERACTIVE_SCOPE_MASK
+    };
+    if granted_bits == 0 {
+        return Err(ApiError::validation("requestedScopes must not be empty"));
+    }
     let allowed = t_status == "active"
         && t_class == "host"
         && crate::client_access::can_connect_target(conn, binding, &b.controller_device_id, &b.target_device_id)?;
@@ -489,9 +502,10 @@ fn authorize_session_with_binding(
             controller_device_id: &b.controller_device_id,
             controller_user_id: &b.controller_user_id,
             target_device_id: &b.target_device_id,
-            scopes: airhand_proto::access::ALL_SCOPES,
+            scopes: granted_bits,
             force_relay: true,
             host_consent_required: false,
+            agent_session,
             issued_at_ms: now,
             connect_deadline_ms: connect_deadline,
             expires_at_ms: expires_at,
@@ -512,12 +526,12 @@ fn authorize_session_with_binding(
         Some(&issued.grant_id),
         "success",
         "low",
-        json!({"scopes": bits_to_names(airhand_proto::access::ALL_SCOPES), "forceRelay": true, "role": binding.role.as_str()}),
+        json!({"scopes": bits_to_names(granted_bits), "forceRelay": true, "role": binding.role.as_str(), "agentSession": agent_session}),
     );
     Ok(Json(json!({
         "decision": "allow",
         "grantId": issued.grant_id,
-        "scopes": bits_to_names(airhand_proto::access::ALL_SCOPES),
+        "scopes": bits_to_names(granted_bits),
         "grantTicket": issued.ticket_b64,
         "forceRelay": true,
         "hostConsentRequired": false,

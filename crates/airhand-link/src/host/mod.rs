@@ -143,8 +143,10 @@ pub struct Incoming {
     pub permit: Arc<permit::PermitBroker>,
     /// 控制面签发 GrantTicket/PermitToken 的 Ed25519 公钥
     pub grant_public_key: [u8; 32],
-    /// 本次会话 GrantTicket 授权的 scope 位图（含 agent.* 即按 Agent 会话强制许可校验）
+    /// 本次会话 GrantTicket 授权的 scope 位图（见 [`crate::host::permit::PermitState`]）
     pub grant_scopes: u64,
+    /// GrantTicket 的标志位（是否 Agent 会话由 [`airhand_proto::access::is_agent_session`] 判定）
+    pub grant_flags: u8,
     /// GrantTicket 里的目标设备 ID（校验 PermitToken 绑定）
     pub target_device_id: [u8; 16],
     /// GrantTicket 里的控制端用户 ID（审计事件 actor）
@@ -163,6 +165,7 @@ struct PendingIncoming {
     controller_device_id: [u8; 16],
     controller_user_id: [u8; 16],
     scopes: u64,
+    flags: u8,
     target_device_id: [u8; 16],
 }
 
@@ -320,6 +323,7 @@ where
                                         controller_device_id: claims.controller_device_id,
                                         controller_user_id: claims.controller_user_id,
                                         scopes: claims.scopes,
+                                        flags: claims.flags,
                                         target_device_id: claims.target_device_id,
                                     },
                                 );
@@ -380,6 +384,7 @@ where
                         permit: permit_broker.clone(),
                         grant_public_key: grant_key,
                         grant_scopes: p.scopes,
+                        grant_flags: p.flags,
                         target_device_id: p.target_device_id,
                         controller_user_id: p.controller_user_id,
                         audit: audit_chain.cloned(),

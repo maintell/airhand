@@ -316,6 +316,7 @@ async fn decide_approval(
                     scopes: scopes as u64,
                     force_relay,
                     host_consent_required: host_consent,
+                    agent_session: airhand_proto::access::is_agent_only_scopes(scopes as u64),
                     issued_at_ms: now,
                     connect_deadline_ms: connect_deadline,
                     expires_at_ms: expires,

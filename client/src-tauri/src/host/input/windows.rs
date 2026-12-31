@@ -16,6 +16,13 @@ use airhand_dock::usb::LinkEvent;
 use airhand_dock::{KeyboardMouse, UsbDevice};
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
 use tracing::warn;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows::Win32::Security::Authentication::Identity::SendSAS;
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
@@ -28,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, MSG, PM_NOREMOVE, PeekMessageW, SM_CMONITORS, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_KEYFIRST, WM_KEYLAST,
 };
+use windows::core::{PCWSTR, w};
 
 use super::keymap::{self, Key, WinKey};
 
@@ -324,6 +332,48 @@ pub struct WinInjector {
     shared: Option<Arc<Mutex<Shared>>>,
     own: HashSet<Control>,
     batch: Vec<INPUT>,
+    /// 组合键 Ctrl+Alt+Delete 已用 SendSAS 发出：吞掉这次及自动重复的按下和随后的松开
+    sas_delete: bool,
+}
+
+/// 本会话正按着的 Control / Alt 键（左右不限）
+fn held_modifier(own: &HashSet<Control>, codes: [&str; 2]) -> Option<Control> {
+    codes
+        .into_iter()
+        .filter_map(keymap::lookup)
+        .map(Control::Key)
+        .find(|key| own.contains(key))
+}
+
+/// 模拟 Ctrl+Alt+Del（安全注意序列）。SendInput 的 Ctrl+Alt+Del 会被 Windows 丢掉，
+/// 只有 SendSAS 有效：安装版被控端以 SYSTEM 身份运行，先启用 SeTcbPrivilege 再调用；
+/// 非 SYSTEM 的调试构建或组策略禁用软件 SAS 时不生效（SendSAS 没有返回值可判断）。
+fn send_sas() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .is_ok()
+        {
+            let mut luid = LUID::default();
+            if LookupPrivilegeValueW(PCWSTR::null(), w!("SeTcbPrivilege"), &mut luid).is_ok() {
+                let state = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let _ = AdjustTokenPrivileges(token, false, Some(&state), 0, None, None);
+            }
+            let _ = CloseHandle(token);
+        }
+    });
+    unsafe { SendSAS(false) };
 }
 
 impl WinInjector {
@@ -339,6 +389,35 @@ impl WinInjector {
         let on_desktop = crate::host::desktop::follow();
         let allow_usb = shared.usb.is_some() && usb::allowed(on_desktop);
         for ev in events {
+            if let InputEvent::Key {
+                code,
+                down,
+                caps_lock: _,
+            } = ev
+                && code == "Delete"
+            {
+                if self.sas_delete {
+                    if !*down {
+                        self.sas_delete = false;
+                    }
+                    continue;
+                }
+                if *down
+                    && let Some(ctrl) = held_modifier(&self.own, ["ControlLeft", "ControlRight"])
+                    && let Some(alt) = held_modifier(&self.own, ["AltLeft", "AltRight"])
+                {
+                    // 真正插上的 USB HID 键盘自己能产生 Ctrl+Alt+Del；
+                    // 走 SendInput 的话 Windows 不接受，必须用 SendSAS。
+                    let via_usb = allow_usb
+                        && shared.held.get(&ctrl).is_some_and(|h| h.usb)
+                        && shared.held.get(&alt).is_some_and(|h| h.usb);
+                    if !via_usb {
+                        send_sas();
+                        self.sas_delete = true;
+                        continue;
+                    }
+                }
+            }
             let device = shared.device().filter(|_| allow_usb);
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
@@ -413,6 +492,7 @@ impl WinInjector {
     }
 
     pub fn release_all(&mut self) {
+        self.sas_delete = false;
         if let Some(shared) = &self.shared
             && !self.own.is_empty()
         {
