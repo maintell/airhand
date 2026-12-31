@@ -21,7 +21,7 @@
 ## Windows
 
 - 被控端只在控制台会话（物理屏幕）里运行：远程桌面（RDP）会话不能被控制
-- 兼容输入路径（`SendInput`，包括没装 usbip-win2 或防窥正在拦截本机键鼠时）不能发送 `Ctrl+Alt+Del`。控制端的操作系统或浏览器也可能先截获这个组合键
+- 兼容输入路径（`SendInput`，包括没装 usbip-win2 或防窥正在拦截本机键鼠时）不能发送 `Ctrl+Alt+Del`；Windows 被控端为所有用户安装时由系统服务调用 `SendSAS`（安装包写入 `SoftwareSASGeneration=3`，受组策略限制时无效），当前用户安装/便携运行仍需 USB HID 键鼠。控制端的操作系统或浏览器也可能先截获这个组合键
 - **VMware Workstation** 可能把 Unicode 文字当成其他按键。Windows 被控端识别到键盘焦点在虚拟机控制台（`MKSEmbedded`）时，自动改发扫描码。请让 Windows 和虚拟机使用相同的键盘布局和大写锁定状态。只能输入单个键或加 Shift 能打出的文字；含无法转换的字符、换行或 Tab 的文本片段不会输入。不同版本的 VMware 可能无法识别。
   - 中文、表情或多行文字请用剪贴板。先确认 Windows 复制的文字能粘贴到虚拟机：VMware 须允许复制粘贴，客户机里的 VMware Tools 桌面组件须正常运行（Linux 通常是 `open-vm-tools-desktop`）。Airhand 只同步到 Windows，不会自动改写剪贴板或按粘贴键。
 - 能硬件解码 AV1 不代表能硬件编码。例如 i5-12400 的 Intel UHD 730 只能解码 AV1，驱动却可能列出 AV1 编码器。Airhand 被控端试编出带序列头的 AV1 关键帧后才提供这个选项；试编失败或超时时，控制端自动选择双方支持的 HEVC 或 H.264。探测结果会缓存到被控端进程退出

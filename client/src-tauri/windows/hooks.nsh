@@ -503,6 +503,9 @@ FunctionEnd
       MessageBox MB_ICONEXCLAMATION "$(AirhandUserFailed)" /SD IDOK
     ${EndIf}
   ${Else}
+    ; 允许系统服务模拟安全注意序列（SendSAS），否则软件 Ctrl+Alt+Del 在未配置该策略的机器上无效。
+    ; 由 --service 进程调用 SendSAS（见 winsvc/service.rs），不依赖 usbip-win2 或 USB HID 键鼠。
+    WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Policies\System" "SoftwareSASGeneration" 3
     DetailPrint "Installing the Airhand service…"
     nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --install'
     Pop $0

@@ -21,8 +21,7 @@ use windows::Win32::Security::Authentication::Identity::SendSAS;
 use windows::Win32::Security::{
     DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
     TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TokenImpersonation, TokenPrimary,
-    TokenSessionId,
+    TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
 };
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Services::{
@@ -36,8 +35,8 @@ use windows::Win32::System::Services::{
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW,
     GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcessToken,
-    PROCESS_INFORMATION, STARTUPINFOW, SetEvent, SetThreadToken, TerminateProcess,
-    WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_INFORMATION, STARTUPINFOW, SetEvent, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -210,39 +209,11 @@ impl Agent {
     }
 }
 
-/// 服务进程（会话 0，SCM 启动的服务）模拟被控端进程的令牌调用 SendSAS：
-/// 模拟的是被控端所在的会话（控制台会话），Windows 只接受服务身份/策略允许的软件 SAS。
+/// 服务进程（会话 0，SCM 启动的服务）直接调用 SendSAS：SAS 发到当前活动的控制台会话。
+/// 不要模拟会话里的令牌——实测模拟后 SendSAS 反而不生效；会话 1 里的被控端进程调用也会被忽略。
 fn send_sas(agent: &Agent) {
-    unsafe {
-        let mut token = HANDLE::default();
-        if let Err(e) =
-            OpenProcessToken(agent.process.0, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token)
-        {
-            warn!(session = agent.session, "SAS: OpenProcessToken failed: {e}");
-            return;
-        }
-        let token = Owned(token);
-        let mut imp = HANDLE::default();
-        if let Err(e) = DuplicateTokenEx(
-            token.0,
-            TOKEN_IMPERSONATE | TOKEN_QUERY,
-            None,
-            SecurityImpersonation,
-            TokenImpersonation,
-            &mut imp,
-        ) {
-            warn!(session = agent.session, "SAS: DuplicateTokenEx failed: {e}");
-            return;
-        }
-        let imp = Owned(imp);
-        if let Err(e) = SetThreadToken(None, Some(imp.0)) {
-            warn!(session = agent.session, "SAS: SetThreadToken failed: {e}");
-            return;
-        }
-        SendSAS(false);
-        let _ = SetThreadToken(None, None);
-        info!(session = agent.session, "sent Ctrl+Alt+Del (SAS)");
-    }
+    unsafe { SendSAS(false) };
+    info!(session = agent.session, "sent Ctrl+Alt+Del (SAS)");
 }
 
 const NO_SESSION: u32 = 0xFFFF_FFFF;
