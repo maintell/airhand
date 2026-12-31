@@ -84,10 +84,18 @@ fn resize_striped(
         let rows = (band.len() / (w as usize * 4)) as u32;
         let mut img = fir::images::Image::from_slice_u8(w, rows, band, fir::PixelType::U8x4)
             .map_err(|e| anyhow!("invalid target image: {e}"))?;
+        // 最后一条的底边理论上正好等于源图高度，但 y0 * scale + rows * scale 的浮点舍入
+        // 可能比它大 1 ulp；fast_image_resize 严格校验 crop 不超出源图，会把整帧判成越界。
+        // 例如网页控制台按页面高度把 max_short 设为 668 时，1918×926 → 1384×668 就会触发。
+        let top = y0 as f64 * scale;
+        let mut height = (rows as f64 * scale).min((src_h as f64 - top).max(0.0));
+        if top + height > src_h as f64 {
+            height = height.next_down();
+        }
         let opts = fir::ResizeOptions::new()
             .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom))
             .use_alpha(false)
-            .crop(0.0, y0 as f64 * scale, src_w as f64, rows as f64 * scale);
+            .crop(0.0, top, src_w as f64, height);
         r.resize(src, &mut img, &opts).context("scaling failed")
     };
     let job = &job;
@@ -625,6 +633,36 @@ mod tests {
                 assert!(striped == whole, "{w}x{h} 分 {n} 条与整幅缩放不同");
             }
         }
+    }
+
+    /// 网页控制台把 max_short 设为 668 时，1918×926 会缩成 1384×668。最后一条的 crop 底边
+    /// 曾有浮点越界，导致 fast_image_resize 报错、编码器每帧重建且没有画面送出。
+    #[test]
+    fn striped_resize_last_band_stays_inside_odd_source_size() {
+        let (sw, sh) = (1918u32, 926u32);
+        let (dw, dh) = target_size(sw, sh, 668);
+        assert_eq!((dw, dh), (1384, 668));
+        let src = synthetic(sw, sh);
+        let img =
+            fir::images::ImageRef::new(sw, sh, src.pixels().unwrap(), fir::PixelType::U8x4).unwrap();
+        let mut whole = vec![0u8; (dw * dh * 4) as usize];
+        let mut one = [fir::Resizer::new()];
+        resize_striped(&img, (sw, sh), &mut whole, (dw, dh), &mut one).unwrap();
+        for n in [2, 3, 4] {
+            let mut striped = vec![1u8; whole.len()];
+            let mut rs: Vec<_> = (0..n).map(|_| fir::Resizer::new()).collect();
+            resize_striped(&img, (sw, sh), &mut striped, (dw, dh), &mut rs).unwrap();
+            assert!(striped == whole, "1918x926→1384x668 分 {n} 条与整幅缩放不同");
+        }
+        let frame = synthetic(sw, sh);
+        let settings = QualitySettings {
+            codec: Codec::H264,
+            max_short: 668,
+            ..Default::default()
+        };
+        let mut encoder = Encoder::new(&frame, &settings, 4000, false, false).unwrap();
+        assert_eq!((encoder.info().width, encoder.info().height), (dw, dh));
+        assert!(encoder.encode(&frame, true).unwrap().unwrap().key);
     }
 
     #[test]
