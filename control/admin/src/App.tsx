@@ -11,7 +11,7 @@ import {
 } from './api'
 import type { Me } from './types'
 import { BrandMark, Field, Modal, ToastProvider, useToast } from './ui'
-import { Login, loginReturnPath } from './pages/Login'
+import { Login } from './pages/Login'
 import { Overview } from './pages/Overview'
 import { Devices } from './pages/Devices'
 import { Groups } from './pages/Groups'
@@ -103,13 +103,6 @@ function Root() {
       setStepUpHandler(null)
     }
   }, [loadMe])
-
-  // 已登录用户带着 next 打开后台登录入口时，直接回到原控制台页面
-  useEffect(() => {
-    if (!me) return
-    const next = loginReturnPath()
-    if (next) window.location.replace(next)
-  }, [me])
 
   const navigate = useCallback((key: string) => {
     window.history.pushState({}, '', key ? `/admin/${key}` : '/admin/')

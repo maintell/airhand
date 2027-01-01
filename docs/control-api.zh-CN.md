@@ -12,6 +12,7 @@
 - **按物理网卡 MAC + 主机名复用设备**：客户端连入时提交物理网卡 MAC 列表与主机名；控制面若找到相同 MAC（或旧设备没有 MAC 数据时同主机名）的活跃设备，直接复用原设备 ID 和原 6 位 ID 并重新签发证书（旧证书随即失效），不再分配新 ID；客户端拿到 6 位 ID 后写入本地存储（桌面端 `config.toml` 的 `[device] short_code`/`device_id`，Web 端 `device.json` 的 `shortCode`/`deviceId`）。只有 MAC 不同的设备才会得到新的 6 位 ID。
 - 预留三个管理字段：租户、身份（`identity`）、备注（`remark`）；填写租户 token 后，身份/备注以 token 上的设置为准。
 - 管理端设备列表返回 `online`（活跃且最近 120 秒内有上报心跳为在线）、`lastSeenAt`、`macs` 等字段，支持按在线/离线筛选（`/api/v1/devices?online=true|false`），管理后台设备页每 15 秒刷新并显示在线列。
+- **每台控制面服务器只允许接入一个 Web 控制台**（`device_class=web`）：已有未吊销的 Web 控制台时，另一台 Web 控制台自动接入返回 `409 web_console_limit`；同一台（按 MAC/主机名复用）重新接入不受影响。吊销原 Web 控制台后才允许接入新的。Web 控制台不出现在管理端设备列表、客户端树和 Open API 设备列表中（按 `class=web` 筛选也不返回）。
 
 ### 配置来源（优先级从高到低）
 
@@ -48,6 +49,14 @@ Windows 客户端：`HKLM\SOFTWARE\Airhand\Provisioning`（若不存在回退 `H
 | SystemAdmin | 是 | 所有角色的客户端 | 是 |
 
 网页版视同客户端接入：使用设备证书 mTLS 访问控制面，数据面 `/ws` 用设备证书换取会话 token，不再依赖管理员 Cookie；界面按角色显示两级树（租户 → 客户端，可搜索）。未绑定 token 的 GuestUser 只显示“仅受控”提示。
+
+### 网页控制台门禁（只能从管理端发起）
+
+网页控制台（`/console/`）不能直接登录或浏览，只能由已登录的管理端页面发起：
+
+1. 管理员在设备列表点「远程控制」或在工作台选中主机时，管理端调用 `POST /api/v1/console/launch`（需要 `console.connect` 权限，走管理员 Cookie + CSRF；可选 `{"deviceId":"..."}` 绑定目标被控端）。接口生成一次性启动票据，返回 `{url: "/console/?ticket=<一次性票据>[&device=<id>]", expiresAt, expiresIn}`。
+2. 浏览器打开该 URL，控制面 `/console` 代理校验票据（60 秒有效、单次使用、绑定签发它的管理员登录会话和目标设备），消费票据后下发 HttpOnly 的 `airhand_console_session` Cookie（`Path=/console`，有效期不超过管理员登录会话），再 303 跳到 `/console/?device=...`。
+3. 之后 `/console/` 下的静态资源、`/console/api/*` 和 `/console/ws` 都必须带有效的控制台会话 Cookie；直接访问 `/console/`（没有从管理端发起）会被送回 `/admin/`，API/WebSocket 返回 `401 console_unauthorized`。管理员退出登录后，已签发的控制台会话立即失效。
 
 ## 3. 客户端接口（设备证书 mTLS）
 

@@ -758,7 +758,8 @@ async fn list_devices(
         "SELECT DISTINCT d.* FROM devices d
          LEFT JOIN device_token_bindings b ON b.device_id=d.id
          LEFT JOIN api_tokens t ON t.id=b.token_id AND t.revoked_at IS NULL
-         WHERE ?2 = 1 OR d.tenant_id=?1 OR t.tenant_id=?1
+         WHERE (?2 = 1 OR d.tenant_id=?1 OR t.tenant_id=?1)
+           AND d.device_class <> 'web'
          ORDER BY d.created_at DESC, d.id",
     )?;
     let mut items = Vec::new();
@@ -1011,14 +1012,26 @@ async fn resume_device(
     if !admin_device_visible(&conn, &user, &id)? {
         return Err(ApiError::not_found("device not found"));
     }
-    let status: Option<String> = conn
-        .query_row("SELECT status FROM devices WHERE id=?1", [&id], |r| r.get(0))
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT status, device_class FROM devices WHERE id=?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
-    let Some(status) = status else {
+    let Some((status, device_class)) = row else {
         return Err(ApiError::not_found("device not found"));
     };
     if status != "suspended" {
         return Err(ApiError::conflict("conflict", format!("device is {status}, not suspended")));
+    }
+    if device_class == "web"
+        && crate::client_access::other_web_console_exists(&conn, Some(&id))?
+    {
+        return Err(ApiError::conflict(
+            "web_console_limit",
+            "only one web console can be connected to this server",
+        ));
     }
     conn.execute(
         "UPDATE devices SET status='active', updated_at=?1 WHERE id=?2",

@@ -221,6 +221,18 @@ async fn submit(
     if stored_nonce != nonce || stored_spki != spki {
         return Err(ApiError::validation("challenge does not match request"));
     }
+    // 每台服务器只允许接入一个 Web 控制台：同一台重新接入（按 MAC/主机名复用）放行，其它一律拒绝
+    if body.device_class == "web"
+        && crate::client_access::other_web_console_exists(
+            &conn,
+            existing.as_ref().map(|d| d.id.as_str()),
+        )?
+    {
+        return Err(ApiError::conflict(
+            "web_console_limit",
+            "only one web console can be connected to this server",
+        ));
+    }
     conn.execute(
         "UPDATE enrollment_challenges SET used_at=?1 WHERE id=?2",
         params![now, body.challenge_id],
@@ -648,6 +660,17 @@ async fn approve(
         &macs,
         Some(&tenant_id),
     )?;
+    if device_class == "web"
+        && crate::client_access::other_web_console_exists(
+            &conn,
+            existing.as_ref().map(|d| d.id.as_str()),
+        )?
+    {
+        return Err(ApiError::conflict(
+            "web_console_limit",
+            "only one web console can be connected to this server",
+        ));
+    }
     if let Some(mode) = &body.management_mode
         && !matches!(mode.as_str(), "managed" | "byod")
     {

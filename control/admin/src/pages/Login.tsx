@@ -3,13 +3,6 @@ import { ApiError, errorText, get, post } from '../api'
 import type { AuthConfig } from '../types'
 import { BrandMark, Field } from '../ui'
 
-/** 从 `/admin/?next=/console/...` 读取登录后要回到的同源控制台地址（只接受 /console 路径） */
-export function loginReturnPath(): string | null {
-  const next = new URLSearchParams(window.location.search).get('next')
-  if (!next || !/^\/console(?:[/?#]|$)/.test(next)) return null
-  return next
-}
-
 export function Login({ onLoggedIn }: { onLoggedIn: () => Promise<void> }) {
   const [config, setConfig] = useState<AuthConfig | null>(null)
   const [email, setEmail] = useState('')
@@ -33,11 +26,6 @@ export function Login({ onLoggedIn }: { onLoggedIn: () => Promise<void> }) {
     setError('')
     try {
       await post('/api/v1/auth/login', { email: email.trim(), password })
-      const next = loginReturnPath()
-      if (next) {
-        window.location.assign(next)
-        return
-      }
       await onLoggedIn()
     } catch (err) {
       setError(err instanceof ApiError && err.status === 401 ? '邮箱或密码错误' : errorText(err))

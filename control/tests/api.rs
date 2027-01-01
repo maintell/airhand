@@ -145,6 +145,77 @@ impl Ctx {
     }
 }
 
+/// 走一遍“管理端发起网页控制台”：POST /api/v1/console/launch → 用管理员 Cookie 兑换一次性票据，
+/// 返回 (控制台会话 Cookie 的 `name=value`、兑换后的 Location、launch 响应)。
+async fn launch_console_cookie(ctx: &Ctx, device_id: Option<&str>) -> (String, String, Value) {
+    let body = match device_id {
+        Some(id) => json!({"deviceId": id}),
+        None => json!({}),
+    };
+    let (status, _, text, launched) = call(
+        &ctx.app,
+        "POST",
+        "/api/v1/console/launch",
+        &ctx.admin_headers(),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "console launch failed: {text}");
+    let url = launched["url"].as_str().expect("launch url missing").to_string();
+    let (status, headers, text, _) = call(
+        &ctx.app,
+        "GET",
+        &url,
+        &[("cookie", ctx.admin_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "ticket exchange failed: {text}");
+    let set_cookie = headers
+        .get(header::SET_COOKIE)
+        .expect("missing console Set-Cookie")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        set_cookie.starts_with("airhand_console_session="),
+        "unexpected console Set-Cookie: {set_cookie}"
+    );
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Path=/console"), "{set_cookie}");
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    (cookie, location, launched)
+}
+
+/// 本地假上游：任何请求都回 `{"proxied":true}`。
+async fn spawn_proxy_upstream() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"proxied":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
 async fn create_group(ctx: &Ctx, name: &str) -> String {
     let (status, _, text, value) = call(
         &ctx.app,
@@ -1354,11 +1425,33 @@ async fn console_proxy_forwards_http_and_respects_enabled() {
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
 
+    // 未从管理端发起：页面送回管理端登录入口，API 返回 401，不能直接登录/浏览控制台
+    let (status, headers, _, _) = call(&ctx.app, "GET", "/console/", &[], None).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/admin/"));
+    let (status, _, text, err) = call(&ctx.app, "GET", "/console/api/config", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(err["error"]["code"], "console_unauthorized");
+    // 没有 CSRF 不能签发启动票据
+    let (status, _, _, _) = call(
+        &ctx.app,
+        "POST",
+        "/api/v1/console/launch",
+        &[("cookie", ctx.admin_cookie.as_str())],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+
+    let (console_cookie, location, _) = launch_console_cookie(&ctx, None).await;
+    assert_eq!(location, "/console/");
+    let cookie_header = format!("{console_cookie}; a=b");
+
     let (status, _, text, value) = call(
         &ctx.app,
         "GET",
         "/console/api/config?x=1",
-        &[("host", "47.100.42.54:38443"), ("cookie", "a=b")],
+        &[("host", "47.100.42.54:38443"), ("cookie", cookie_header.as_str())],
         None,
     )
     .await;
@@ -1367,7 +1460,7 @@ async fn console_proxy_forwards_http_and_respects_enabled() {
     let req = rx.recv().await.unwrap();
     assert!(req.starts_with("GET /api/config?x=1 HTTP/1.1"), "{req}");
     assert!(req.to_lowercase().contains("x-forwarded-host:"), "{req}");
-    assert!(req.to_lowercase().contains("cookie: a=b"), "{req}");
+    assert!(req.to_lowercase().contains("cookie:") && req.contains("a=b"), "{req}");
 
     // 内部 Agent 端点不得经公网控制台反代访问
     let (status, _, _, _) = call(&ctx.app, "GET", "/console/internal/agent/tools", &[], None).await;
@@ -1433,6 +1526,7 @@ async fn console_proxy_websocket_bridges_after_upgrade() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
+    let (console_cookie, _, _) = launch_console_cookie(&ctx, None).await;
 
     // 真 hyper 服务器 + with_upgrades（和 main.rs 一致，直接 oneshot 测不出升级）
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1450,9 +1544,23 @@ async fn console_proxy_websocket_bridges_after_upgrade() {
         }
     });
 
+    // 没有控制台会话的 WebSocket 升级必须被拒绝
+    let mut anon = tokio::net::TcpStream::connect(("127.0.0.1", srv_port)).await.unwrap();
+    let bad_req = format!(
+        "GET /console/ws HTTP/1.1\r\nHost: 127.0.0.1:{srv_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    anon.write_all(bad_req.as_bytes()).await.unwrap();
+    let mut bad = vec![0u8; 512];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), anon.read(&mut bad))
+        .await
+        .expect("anonymous ws response timeout")
+        .unwrap();
+    let bad_head = String::from_utf8_lossy(&bad[..n]).to_string();
+    assert!(bad_head.starts_with("HTTP/1.1 401"), "{bad_head}");
+
     let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", srv_port)).await.unwrap();
     let req = format!(
-        "GET /console/ws HTTP/1.1\r\nHost: 127.0.0.1:{srv_port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /console/ws HTTP/1.1\r\nHost: 127.0.0.1:{srv_port}\r\nCookie: {console_cookie}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     cli.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
@@ -2879,6 +2987,48 @@ async fn auto_enroll(ctx: &Ctx, class: &str, name: &str, identity: &str, remark:
     (device_id, cert_pem, short_code)
 }
 
+/// 只提交自动接入（不轮询证书）：用于验证登记阶段的限制（例如每台服务器只允许一个 Web 控制台）。
+async fn auto_enroll_submit_only(
+    ctx: &Ctx,
+    class: &str,
+    hostname: &str,
+    macs: &[&str],
+) -> (StatusCode, String, Value) {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
+    let spki = airhand_control::pki::csr_spki_der(&csr_pem).unwrap();
+    let audit_doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let audit_pub = Ed25519KeyPair::from_pkcs8(audit_doc.as_ref()).unwrap().public_key().as_ref().to_vec();
+    let macs: Vec<String> = macs.iter().map(|m| (*m).to_string()).collect();
+    let base = json!({
+        "publicKeySpki": b64(&spki),
+        "auditPublicKey": b64(&audit_pub),
+        "deviceClass": class,
+        "hostname": hostname,
+        "os": "Linux",
+        "osVersion": "",
+        "arch": "x86_64",
+        "clientVersion": "0.6.10",
+        "displayName": hostname,
+        "autoApprove": true,
+        "macs": macs,
+    });
+    let (status, _, text, ch) = call(&ctx.app, "POST", "/api/v1/enrollments/challenge", &[], Some(base.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "challenge failed: {text}");
+    let challenge_id = ch["challengeId"].as_str().unwrap().to_string();
+    let nonce_b64 = ch["nonce"].as_str().unwrap().to_string();
+    let msg = format!("airhand-enroll-v1\n{challenge_id}\n{nonce_b64}");
+    let proof = key.sign(msg.as_bytes()).unwrap();
+    let mut submit = base;
+    submit["challengeId"] = json!(challenge_id);
+    submit["nonce"] = json!(nonce_b64);
+    submit["csrPem"] = json!(csr_pem);
+    submit["ownershipProof"] = json!(b64(&proof));
+    let (status, _, text, value) = call(&ctx.app, "POST", "/api/v1/enrollments", &[], Some(submit)).await;
+    (status, text, value)
+}
+
 /// 同一物理网卡 MAC + 主机名重复接入必须复用原设备与 6 位 ID；换 MAC 才是新设备；
 /// 管理端设备列表返回在线状态并支持按在线/离线筛选。
 #[tokio::test]
@@ -3014,17 +3164,243 @@ async fn web_console_is_system_admin_and_can_manage_all_devices() {
     assert_eq!(tok["tenantId"], me["tenantId"]);
     assert!(tok["accessToken"].as_str().is_some_and(|s| !s.is_empty()));
 
-    // 管理端设备列表也显示网页控制台为 SystemAdmin
+    // 管理端设备列表不直接列出 Web 控制台（即使按 class=web 筛选也不返回），普通设备照常列出
     let (status, _, text, list) = call(&ctx.app, "GET", "/api/v1/devices", &ctx.admin_headers(), None).await;
     assert_eq!(status, StatusCode::OK, "{text}");
-    let web_dev = list["items"]
+    let items = list["items"].as_array().unwrap();
+    assert!(items.iter().any(|d| d["shortCode"] == host_code.as_str()));
+    assert!(
+        !items.iter().any(|d| d["deviceClass"] == "web" || d["shortCode"] == web_code.as_str()),
+        "web console must not be listed in the admin device list"
+    );
+    let (status, _, _, filtered) = call(&ctx.app, "GET", "/api/v1/devices?class=web", &ctx.admin_headers(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(filtered["items"].as_array().unwrap().is_empty());
+
+    // Open API / 客户端树同样不列出 Web 控制台
+    let (tree_status, _, _, tree) = call_with_cert(&ctx.app, "GET", "/api/v1/client/tree", &[], None, Some(&web_cert)).await;
+    assert_eq!(tree_status, StatusCode::OK);
+    let listed: Vec<&Value> = tree["tenants"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["shortCode"] == web_code.as_str())
-        .expect("web device missing");
-    assert_eq!(web_dev["role"], "system_admin");
-    assert_eq!(web_dev["roleLabel"], "SystemAdmin");
+        .flat_map(|t| t["devices"].as_array().unwrap().iter())
+        .collect();
+    assert!(!listed.iter().any(|d| d["deviceClass"] == "web"));
+}
+
+/// 每台服务器只能接入一个 Web 控制台：同机重复接入复用原设备，另一台被拒绝；吊销后可以换新。
+#[tokio::test]
+async fn only_one_web_console_can_be_connected_per_server() {
+    let ctx = setup().await;
+    let (web_id, _cert1, code1, first) =
+        auto_enroll_mac(&ctx, "web", "web-console-a", "web-console-a", "网页控制台", "", &["AA:BB:CC:DD:EE:22"]).await;
+    assert_eq!(first["reused"], false);
+
+    // 同一台（同物理网卡 MAC + 主机名）重新接入：复用原设备与 6 位 ID，不占第二个名额
+    let (same_id, _cert2, code2, reused) =
+        auto_enroll_mac(&ctx, "web", "web-console-a", "web-console-a", "网页控制台", "", &["AA:BB:CC:DD:EE:22"]).await;
+    assert_eq!(reused["reused"], true);
+    assert_eq!(same_id, web_id);
+    assert_eq!(code2, code1);
+
+    // 另一台 Web 控制台接入：409 web_console_limit
+    let (status, text, body) =
+        auto_enroll_submit_only(&ctx, "web", "web-console-b", &["AA:BB:CC:DD:EE:23"]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(body["error"]["code"], "web_console_limit");
+    let active_web: i64 = {
+        let conn = ctx.state.db.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM devices WHERE device_class='web' AND status <> 'revoked'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(active_web, 1);
+
+    // 吊销原 Web 控制台后才允许接入新的
+    let (status, _, text, _) = call(
+        &ctx.app,
+        "POST",
+        &format!("/api/v1/devices/{web_id}/revoke"),
+        &ctx.admin_headers(),
+        Some(json!({"reason": "replace web console"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, text, body) =
+        auto_enroll_submit_only(&ctx, "web", "web-console-b", &["AA:BB:CC:DD:EE:23"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert_eq!(body["status"], "approved");
+    let _ = (_cert1, code1);
+}
+
+/// 网页控制台只能由管理端发起：启动票据一次性、绑定管理员登录会话和目标设备，兑换后才可用控制台会话访问。
+#[tokio::test]
+async fn console_access_requires_admin_launch_and_ticket_is_single_use() {
+    let ctx = setup().await;
+    // 未启用时不能签发启动入口
+    let (status, _, _, _) = call(
+        &ctx.app, "POST", "/api/v1/console/launch", &ctx.admin_headers(), Some(json!({})),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let upstream = spawn_proxy_upstream().await;
+    let (status, _, text, _) = call(
+        &ctx.app,
+        "PATCH",
+        "/api/v1/system/settings",
+        &ctx.admin_headers(),
+        Some(json!({
+            "console": {"enabled": true, "path": "/console/", "upstreamUrl": format!("http://127.0.0.1:{upstream}")}
+        })),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    // 没有 console.connect 的账号不能签发启动入口
+    let (status, _, text, role) = call(
+        &ctx.app,
+        "POST",
+        "/api/v1/roles",
+        &ctx.admin_headers(),
+        Some(json!({"name": "no_console_launch", "permissions": ["devices.read"]})),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    create_user(&ctx, "launchless@example.com", "launchless-password-1", &[role["id"].as_str().unwrap()]).await;
+    let (cookie2, csrf2, _) = login(&ctx.app, "launchless@example.com", "launchless-password-1").await;
+    let (status, _, _, _) = call(
+        &ctx.app,
+        "POST",
+        "/api/v1/console/launch",
+        &[("cookie", cookie2.as_str()), ("x-csrf-token", csrf2.as_str())],
+        Some(json!({})),
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (host_id, _host_cert, _host_code, _) =
+        auto_enroll_mac(&ctx, "host", "TARGET-HOST", "target-host", "", "", &["AA:BB:CC:DD:EE:31"]).await;
+    // Web 控制台本身不能作为远程控制目标
+    let (web_id, _web_cert, _web_code, _) =
+        auto_enroll_mac(&ctx, "web", "web-console", "web-console", "网页控制台", "", &["AA:BB:CC:DD:EE:32"]).await;
+    let (status, _, _, _) = call(
+        &ctx.app,
+        "POST",
+        "/api/v1/console/launch",
+        &ctx.admin_headers(),
+        Some(json!({"deviceId": web_id})),
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 管理端签发启动入口（绑定目标设备）
+    let (status, _, text, launched) = call(
+        &ctx.app,
+        "POST",
+        "/api/v1/console/launch",
+        &ctx.admin_headers(),
+        Some(json!({"deviceId": host_id})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let url = launched["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with("/console/?ticket="), "{url}");
+    assert!(url.contains(&format!("device={host_id}")), "{url}");
+
+    // 无管理员登录 Cookie 不能兑换；另一个管理员会话也不能兑换这张票据
+    let (status, _, _, _) = call(&ctx.app, "GET", &url, &[], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _, _) = call(
+        &ctx.app,
+        "GET",
+        &url,
+        &[("cookie", cookie2.as_str())],
+        None,
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 篡改 device 参数被拒绝，且不消耗票据
+    let tampered = url.replace(
+        &format!("device={host_id}"),
+        "device=0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+    );
+    let (status, _, _, _) = call(
+        &ctx.app,
+        "GET",
+        &tampered,
+        &[("cookie", ctx.admin_cookie.as_str())],
+        None,
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 正确兑换：303 到控制台并种下 HttpOnly 控制台会话 Cookie
+    let (status, headers, text, _) = call(
+        &ctx.app,
+        "GET",
+        &url,
+        &[("cookie", ctx.admin_cookie.as_str())],
+        None,
+    ).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+    let expected_location = format!("/console/?device={host_id}");
+    assert_eq!(
+        headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        Some(expected_location.as_str())
+    );
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
+    assert!(set_cookie.starts_with("airhand_console_session="), "{set_cookie}");
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Path=/console"), "{set_cookie}");
+    let console_cookie = set_cookie.split(';').next().unwrap().to_string();
+
+    // 同一票据不能二次使用
+    let (status, _, _, _) = call(
+        &ctx.app,
+        "GET",
+        &url,
+        &[("cookie", ctx.admin_cookie.as_str())],
+        None,
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 兑换后的会话可访问控制台页面/API（经代理到上游）
+    let (status, _, text, value) = call(
+        &ctx.app,
+        "GET",
+        "/console/api/config",
+        &[("cookie", console_cookie.as_str())],
+        None,
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(value["proxied"], true);
+    let page_url = format!("/console/?device={host_id}");
+    let (status, _, text, _) = call(
+        &ctx.app,
+        "GET",
+        &page_url,
+        &[("cookie", console_cookie.as_str())],
+        None,
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    // 直接打开控制台（没有管理端启动入口/会话）：送回管理端
+    let (status, headers, _, _) = call(&ctx.app, "GET", &page_url, &[], None).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/admin/"));
+
+    // 管理端退出登录后，已签发的控制台会话立即失效
+    let (status, _, text, _) = call(
+        &ctx.app,
+        "POST",
+        "/api/v1/auth/logout",
+        &ctx.admin_headers(),
+        Some(json!({})),
+    ).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    let (status, _, _, _) = call(
+        &ctx.app,
+        "GET",
+        "/console/api/config",
+        &[("cookie", console_cookie.as_str())],
+        None,
+    ).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 /// 交互控制默认请求 ALL_SCOPES（含 agent.*）：票据必须标成非 Agent 会话，且只授予交互 scope；

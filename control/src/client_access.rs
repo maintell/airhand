@@ -233,6 +233,28 @@ pub fn macs_json_for(macs: &[String]) -> Option<String> {
     (!macs.is_empty()).then(|| serde_json::to_string(macs).unwrap_or_else(|_| "[]".into()))
 }
 
+/// 这台控制面服务器上是否已经接入了另一个未吊销的 Web 控制台。
+/// 每台服务器只允许接入一个 Web 控制台；`exclude_device_id` 用于排除正在复用/重新批准的同一台设备。
+pub fn other_web_console_exists(
+    conn: &Connection,
+    exclude_device_id: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let count: i64 = match exclude_device_id {
+        Some(id) => conn.query_row(
+            "SELECT COUNT(*) FROM devices
+             WHERE device_class='web' AND status <> 'revoked' AND id <> ?1",
+            [id],
+            |r| r.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT COUNT(*) FROM devices WHERE device_class='web' AND status <> 'revoked'",
+            [],
+            |r| r.get(0),
+        )?,
+    };
+    Ok(count > 0)
+}
+
 #[derive(Debug, Clone)]
 pub struct ExistingDevice {
     pub id: String,
@@ -698,7 +720,7 @@ pub fn scoped_devices(
                 COALESCE(d.remark,''), d.last_seen_at, d.last_ip,
                 COALESCE(d.network_json,'[]'), COALESCE(d.posture_json,'{}')
          FROM devices d LEFT JOIN tenants tn ON tn.id=d.tenant_id
-         WHERE d.status='active' AND d.id <> ?1
+         WHERE d.status='active' AND d.id <> ?1 AND d.device_class <> 'web'
          ORDER BY d.display_name, d.id",
     )?;
     let rows = stmt.query_map([controller_device_id], |r| {

@@ -95,6 +95,8 @@ export function Workbench({ me }: { me: Me }) {
       return ''
     }
   })
+  const [frameUrl, setFrameUrl] = useState('')
+  const [frameError, setFrameError] = useState('')
   const [input, setInput] = useState('')
   const [items, setItems] = useState<WbEvent[]>([])
   const [running, setRunning] = useState(false)
@@ -158,6 +160,28 @@ export function Workbench({ me }: { me: Me }) {
       if (host) setDeviceId(host.id)
     }
   }, [devices.data, deviceId])
+
+  // 网页控制台只能从管理端发起：换目标主机时先申请一次性启动入口，再由控制面换取控制台会话
+  useEffect(() => {
+    if (!deviceId) {
+      setFrameUrl('')
+      setFrameError('')
+      return
+    }
+    let cancelled = false
+    setFrameUrl('')
+    setFrameError('')
+    post<{ url: string }>('/api/v1/console/launch', { deviceId })
+      .then((res) => {
+        if (!cancelled) setFrameUrl(res.url)
+      })
+      .catch((e) => {
+        if (!cancelled) setFrameError(errorText(e))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [deviceId])
 
   useEffect(() => {
     if (!running && !following) return
@@ -452,13 +476,19 @@ export function Workbench({ me }: { me: Me }) {
           </div>
           {deviceId ? (
             <div className={`wb-screen ${activeTool ? 'tool-active' : ''}`}>
-              <iframe
-                key={deviceId}
-                className="wb-frame"
-                title="实时画面"
-                src={`/console/?device=${encodeURIComponent(deviceId)}`}
-                allow="clipboard-read; clipboard-write; fullscreen"
-              />
+              {frameUrl ? (
+                <iframe
+                  key={frameUrl}
+                  className="wb-frame"
+                  title="实时画面"
+                  src={frameUrl}
+                  allow="clipboard-read; clipboard-write; fullscreen"
+                />
+              ) : (
+                <div className="muted" style={{ padding: 24 }}>
+                  {frameError ? `无法打开实时画面：${frameError}` : '正在打开实时画面…'}
+                </div>
+              )}
               {activeTool && (
                 <div className="wb-screen-badge" role="status">
                   <span className="dot" />

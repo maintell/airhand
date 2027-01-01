@@ -12,6 +12,7 @@ const MIGRATION_0003: &str = include_str!("../migrations/0003_agent.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_agent_workbench.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_workbench_modes.sql");
 const MIGRATION_0006: &str = include_str!("../migrations/0006_client_access.sql");
+const MIGRATION_0007: &str = include_str!("../migrations/0007_console_gate.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -69,6 +70,8 @@ impl Db {
         ensure_column(&conn, "api_tokens", "token_prefix", "TEXT NOT NULL DEFAULT ''")?;
         conn.execute_batch(MIGRATION_0006)
             .context("applying schema migration 0006_client_access")?;
+        conn.execute_batch(MIGRATION_0007)
+            .context("applying schema migration 0007_console_gate")?;
         crate::client_access::ensure_guest_tenant(&conn)?;
         crate::client_access::backfill_short_codes(&conn)?;
         Ok(Self {
@@ -121,7 +124,7 @@ mod tests {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
             .unwrap()
@@ -155,6 +158,8 @@ mod tests {
             "agent_tasks",
             "agent_task_steps",
             "device_token_bindings",
+            "console_launch_tickets",
+            "console_sessions",
         ] {
             assert!(tables.iter().any(|t| t == expected), "missing table {expected}");
         }

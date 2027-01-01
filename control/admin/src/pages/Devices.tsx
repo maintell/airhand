@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { get, patch, post } from '../api'
+import { errorText, get, patch, post } from '../api'
 import {
   canDo,
   fmtTime,
@@ -131,7 +131,6 @@ export function Devices({ me }: Props) {
           <option value="host">被控端</option>
           <option value="controller">主控端</option>
           <option value="agent">智能体</option>
-          <option value="web">网页端</option>
         </select>
         <select className="select" value={groupId} onChange={(e) => setGroupId(e.target.value)}>
           <option value="">全部分组</option>
@@ -262,16 +261,17 @@ export function Devices({ me }: Props) {
       )}
 
       {remoteDevice && consoleCfg?.enabled && (
-        <RemoteControlModal device={remoteDevice} path={consoleCfg.path || '/console/'} me={me} onClose={() => setRemoteDevice(null)} />
+        <RemoteControlModal device={remoteDevice} me={me} onClose={() => setRemoteDevice(null)} />
       )}
     </>
   )
 }
 
-function RemoteControlModal({ device, path, me, onClose }: { device: Device; path: string; me: Me; onClose: () => void }) {
-  const [url] = useState(() => `${path.replace(/\/$/, '')}/?device=${encodeURIComponent(device.id)}`)
+function RemoteControlModal({ device, me, onClose }: { device: Device; me: Me; onClose: () => void }) {
   const [opened, setOpened] = useState(false)
   const [blocked, setBlocked] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
   const canSim = canDo(me, 'policies.read')
   const sim = useAsync(
     () =>
@@ -288,13 +288,27 @@ function RemoteControlModal({ device, path, me, onClose }: { device: Device; pat
   const result = sim.data
   const noScopes = result && result.allowedScopes.length === 0
 
-  const open = () => {
-    const win = window.open(url, `airhand-console-${device.id}`, 'popup=yes,width=1360,height=880')
-    if (win) {
-      setOpened(true)
-      setBlocked(false)
-    } else {
+  const open = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    setBlocked(false)
+    // 先同步打开窗口（异步请求之后再开会被浏览器当成弹窗拦截），拿到一次性启动入口后再导航
+    const win = window.open('about:blank', `airhand-console-${device.id}`, 'popup=yes,width=1360,height=880')
+    if (!win) {
       setBlocked(true)
+      setBusy(false)
+      return
+    }
+    try {
+      const res = await post<{ url: string }>('/api/v1/console/launch', { deviceId: device.id })
+      setOpened(true)
+      win.location.replace(new URL(res.url, window.location.origin).toString())
+    } catch (e) {
+      win.close()
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -307,8 +321,8 @@ function RemoteControlModal({ device, path, me, onClose }: { device: Device; pat
           <button className="btn ghost" onClick={onClose}>
             关闭
           </button>
-          <button className="btn primary" onClick={open}>
-            打开控制台
+          <button className="btn primary" onClick={() => void open()} disabled={busy}>
+            {busy ? '正在打开…' : '打开控制台'}
           </button>
         </>
       }
@@ -323,7 +337,7 @@ function RemoteControlModal({ device, path, me, onClose }: { device: Device; pat
           {device.groupName && <span className="muted">{device.groupName}</span>}
         </div>
         <div className="muted" style={{ fontSize: 12 }}>
-          通过浏览器直接控制这台设备（v11 网页控制台，使用当前登录身份，无需控制码）。
+          在浏览器中控制这台设备（网页控制台只能从管理端发起，每次打开都会生成一次性启动入口）。
         </div>
       </div>
       {sim.loading && canSim && <div className="muted">正在检查授权…</div>}
@@ -353,17 +367,19 @@ function RemoteControlModal({ device, path, me, onClose }: { device: Device; pat
           设备当前离线，控制台会等待它上线后再连接。
         </div>
       )}
+      {error && (
+        <div className="banner bad" style={{ marginBottom: 0 }}>
+          {error}
+        </div>
+      )}
       {blocked && (
         <div className="banner bad" style={{ marginBottom: 0 }}>
-          浏览器阻止了弹窗，请直接点击打开：{' '}
-          <a href={url} target="_blank" rel="noreferrer">
-            {url}
-          </a>
+          浏览器阻止了弹窗，请允许本页面打开弹窗后重试。
         </div>
       )}
       {opened && (
         <div className="muted" style={{ fontSize: 12 }}>
-          已在新窗口打开：<span className="mono">{url}</span>
+          已在新窗口打开控制台。
         </div>
       )}
     </Modal>

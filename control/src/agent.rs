@@ -1226,7 +1226,8 @@ pub fn execute_read(
             let mut stmt = conn.prepare(
                 "SELECT id, display_name, device_class, status, os, last_seen_at, tenant_id,
                         COALESCE(short_code,''), COALESCE(identity,''), COALESCE(remark,'')
-                 FROM devices WHERE (?1 IS NULL OR tenant_id=?1) ORDER BY display_name, id LIMIT ?2",
+                 FROM devices WHERE (?1 IS NULL OR tenant_id=?1) AND device_class <> 'web'
+                 ORDER BY display_name, id LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![tenant_opt, limit * 5], |r| {
                 Ok((
@@ -1860,14 +1861,14 @@ pub fn apply_write(
         "suspend_device" | "resume_device" | "revoke_device" => {
             let device_id = arg_str(args, "deviceId")?;
             let reason = opt_str(args, "reason");
-            let old: Option<String> = conn
+            let old: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT status FROM devices WHERE id=?1 AND tenant_id=?2",
+                    "SELECT status, device_class FROM devices WHERE id=?1 AND tenant_id=?2",
                     params![device_id, tenant],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(old) = old else {
+            let Some((old, device_class)) = old else {
                 return Err(ApiError::not_found("device not found"));
             };
             let (new_status, action) = match name {
@@ -1880,6 +1881,15 @@ pub fn apply_write(
             }
             if name != "resume_device" && old == "revoked" {
                 return Err(ApiError::conflict("conflict", "device already revoked"));
+            }
+            if name == "resume_device"
+                && device_class == "web"
+                && crate::client_access::other_web_console_exists(conn, Some(device_id.as_str()))?
+            {
+                return Err(ApiError::conflict(
+                    "web_console_limit",
+                    "only one web console can be connected to this server",
+                ));
             }
             conn.execute(
                 "UPDATE devices SET status=?1, updated_at=?2 WHERE id=?3",
@@ -2070,6 +2080,12 @@ pub fn apply_write(
             }
             if status != "pending" {
                 return Err(ApiError::conflict("conflict", format!("enrollment is {status}")));
+            }
+            if device_class == "web" && crate::client_access::other_web_console_exists(conn, None)? {
+                return Err(ApiError::conflict(
+                    "web_console_limit",
+                    "only one web console can be connected to this server",
+                ));
             }
             let device_id = uuid_v7();
             let issued = state
